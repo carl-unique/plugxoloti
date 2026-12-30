@@ -71,7 +71,7 @@ jobs:
           find build -name 'plugtest*' -type f -perm -u+x -path '*Release*' ! -name '*.pdb' | head -1 > test-path.txt
           test="$(cat test-path.txt)"; failed=""
           run() { if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a "$@"; else "$@"; fi; }
-          for part in library trust stop main; do run "./$test" "build/test-$part" $part || failed="$failed $part"; done
+          for part in library trust language stop main; do run "./$test" "build/test-$part" $part || failed="$failed $part"; done
           [ -z "$failed" ] || { echo "Failed:$failed"; exit 1; }
 
       - uses: actions/upload-artifact@v7

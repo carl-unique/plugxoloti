@@ -14,23 +14,37 @@ struct Worker : juce::Thread { std::function<void()> fn; Worker (std::function<v
 // Modules with a reference attribute only compile together with the module they point to. Tried in turn: modules in the same folder, in the folders above it, and the usual targets.
 static std::vector<ModuleDef::Ptr> partnersFor (const ModuleDef& d, const std::vector<ModuleDef::Ptr>& all)
 {
-    static const char* const usual[] = { "table/", "delay/write", "sss/table/", "sss/delay/", "sss/array/", "tiar/", "rbrt/", "drj/", "TSG/", "jt/", "patch/", "ctrl/", "sel/", "string/", "sptnk/", "phi/", "stream/", "rand/" };
-    std::vector<ModuleDef::Ptr> r; std::set<const ModuleDef*> seen; auto add = [&] (auto&& want) { for (auto& t : all) if (t.get() != &d && t->declaration.trim().isNotEmpty() && want (t->id) && std::none_of (t->attribs.begin(), t->attribs.end(), [] (auto& a) { return a.kind == "objref"; }) && seen.insert (t.get()).second) r.push_back (t); };
+    static const char* const usual[] = { "table/alloc 32b", "table/", "delay/write", "sss/table/", "sss/delay/", "sss/array/", "tiar/", "rbrt/", "drj/", "TSG/", "jt/", "patch/", "ctrl/", "sel/", "string/", "sptnk/", "phi/", "stream/", "rand/" };
+    std::vector<ModuleDef::Ptr> r; std::set<const ModuleDef*> seen; auto add = [&] (auto&& want) { for (auto& t : all) if (t.get() != &d && t->declaration.trim().isNotEmpty() && want (t->id) && seen.insert (t.get()).second) r.push_back (t); };
     for (auto dir = d.id.upToLastOccurrenceOf ("/", false, false); dir.isNotEmpty() && dir != d.id; dir = dir.contains ("/") ? dir.upToLastOccurrenceOf ("/", false, false) : juce::String()) add ([&] (const juce::String& id) { return id.startsWith (dir + "/"); });
     add ([] (const juce::String& id) { return std::any_of (std::begin (usual), std::end (usual), [&] (auto* u) { return id.startsWith (u); }); }); add ([] (const juce::String&) { return true; });
     return r;
+}
+// The same list, with modules first that offer what this one asks for ("attr_table.LENGTH")
+static std::vector<ModuleDef::Ptr> partnersFor (const ModuleDef& d, const juce::String& ref, const std::vector<ModuleDef::Ptr>& candidates)
+{
+    std::set<std::string> members; const auto code = (d.declaration + d.init + d.krate + d.srate + d.midi + d.dispose).toStdString(); const auto key = "attr_" + ref.toStdString();
+    for (size_t at = 0; (at = code.find (key, at)) != std::string::npos;) { at += key.size(); auto e = code.find_first_not_of (" )", at); if (e == std::string::npos) break; if (code[e] == '.') ++e; else if (code.compare (e, 2, "->") == 0) e += 2; else continue; auto z = e; while (z < code.size() && (std::isalnum ((unsigned char) code[z]) || code[z] == '_')) ++z; if (z > e) members.insert (code.substr (e, z - e)); }
+    std::vector<std::pair<int, ModuleDef::Ptr>> list; for (auto& t : candidates) { int n = 0; for (auto& m : members) if (t->declaration.containsWholeWord (juce::String (m))) n += 2; if (std::none_of (t->attribs.begin(), t->attribs.end(), [] (auto& a) { return a.kind == "objref"; })) ++n; n = n * 2 + (t->id.startsWith ("table/alloc") || t->id.startsWith ("delay/write") ? 1 : 0); list.push_back ({ -n, t }); }
+    std::stable_sort (list.begin(), list.end(), [] (auto& a, auto& b) { return a.first < b.first; }); std::vector<ModuleDef::Ptr> r; for (auto& [n, t] : list) r.push_back (t); return r;
+}
+// Numbers and texts a user might type into the settings of a module, four sets; 0 = as it comes
+static std::map<juce::String, juce::String> sampleSettings (const ModuleDef& d, int set)
+{
+    static const char* const texts[] = { "", "t", "void setup(){}\nvoid loop(){}", "{1}", "1" }; std::map<juce::String, juce::String> v; int n = 1; if (set < 1 || set > 4) return v;
+    for (auto& a : d.attribs) if (a.kind == "spinner") v[a.name] = juce::String (a.defaultValue.getIntValue() + ++n); else if (a.kind.startsWith ("text") || a.kind == "table") v[a.name] = texts[set]; return v;
 }
 static int compileAll (const juce::StringArray& roots)
 {
     Library lib; for (auto& r : roots) lib.addFolder (juce::File::getCurrentWorkingDirectory().getChildFile (r.trimCharactersAtStart ("?")), ! r.startsWithChar ('?'));     // "?folder": community modules, stricter rules for include files
     std::vector<ModuleDef::Ptr> defs; for (auto& [id, d] : lib.all()) defs.push_back (d);
-    std::vector<std::string> errors (defs.size()); std::vector<ModuleDef::Ptr> partner (defs.size()); std::atomic<size_t> next { 0 }; std::atomic<int64_t> us { 0 };
+    std::vector<std::string> errors (defs.size()); std::vector<std::vector<ModuleDef::Ptr>> partner (defs.size()); std::vector<int> settings (defs.size()); std::atomic<size_t> next { 0 }; std::atomic<int64_t> us { 0 };
     static AudioIO io; const auto syms = runtimeSymbols (io); static int64_t dummy[4096] {};
     const std::map<juce::String, juce::String> builtins { {"attr_midichannel","0"},{"attr_mididevice","0"},{"attr_midiport","0"},{"attr_poly","1"} };
-    auto compileOne = [&] (size_t i, const std::map<juce::String, CodeGen::Ref>& refs) -> std::string
+    auto compileOne = [&] (size_t i, const std::map<juce::String, CodeGen::Ref>& refs, const std::map<juce::String, juce::String>& values = {}) -> std::string
     {
         try {        // an exception would end this thread, and the modules it did not get to would count as good
-            auto g = CodeGen::generate (*defs[i], {}, refs, builtins, (unsigned) i + 1); if (! g.error.empty()) return g.error;
+            auto g = CodeGen::generate (*defs[i], values, refs, builtins, (unsigned) i + 1); if (! g.error.empty()) return g.error;
             auto all = syms; for (auto& [sym, target] : g.externs) all[sym] = dummy;
             const auto t = juce::Time::getHighResolutionTicks(); std::string e; auto m = JitModule::compile (g.source, "module", all, e);
             us += (int64_t) (1e6 * juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t));
@@ -47,15 +61,20 @@ static int compileAll (const juce::StringArray& roots)
                 for (size_t i; (i = next++) < defs.size();)
                 {
                     juce::StringArray refs; for (auto& a : defs[i]->attribs) if (a.kind == "objref") refs.add (a.name);
-                    if (refs.isEmpty()) { errors[i] = compileOne (i, {}); continue; }
-                    std::string first; int tries = 0;
-                    for (auto& t : partnersFor (*defs[i], defs))
+                    auto withSettings = [&] (const std::map<juce::String, CodeGen::Ref>& m) -> std::string      // a module that needs a text or other numbers from the user is not broken
                     {
-                        std::map<juce::String, CodeGen::Ref> m; for (auto& a : refs) m[a] = { t.get(), {} };
-                        auto e = compileOne (i, m); if (e.empty()) { partner[i] = t; break; }
-                        if (first.empty()) first = e; if (++tries == 150) break;
+                        const auto e = compileOne (i, m); if (e.empty() || std::none_of (defs[i]->attribs.begin(), defs[i]->attribs.end(), [] (auto& a) { return a.kind == "spinner" || a.kind.startsWith ("text") || a.kind == "table"; })) return e; 
+                        for (int k = 1; k <= 4; ++k) if (compileOne (i, m, sampleSettings (*defs[i], k)).empty()) { settings[i] = k; return {}; }
+                        return e;
+                    };
+                    if (refs.isEmpty()) { errors[i] = withSettings ({}); continue; }
+                    std::string first; const auto all = partnersFor (*defs[i], defs); std::vector<std::vector<ModuleDef::Ptr>> lists; for (auto& a : refs) lists.push_back (partnersFor (*defs[i], a, all));
+                    for (size_t k = 0; k < 40 && k < all.size() && partner[i].empty(); ++k)
+                    {
+                        std::map<juce::String, CodeGen::Ref> m; std::vector<ModuleDef::Ptr> used; for (int r = 0; r < refs.size(); ++r) { used.push_back (lists[(size_t) r][k]); m[refs[r]] = { used.back().get(), {} }; }
+                        const auto e = k == 0 ? withSettings (m) : compileOne (i, m); if (e.empty()) partner[i] = used; else if (k == 0) first = "with " + used[0]->id.toStdString() + ": " + e;
                     }
-                    if (partner[i] == nullptr) errors[i] = "no partner found: " + first;
+                    if (partner[i].empty()) errors[i] = "no partner found, " + first;
                 }
             }));
     }
@@ -64,9 +83,10 @@ static int compileAll (const juce::StringArray& roots)
         std::map<juce::String, std::pair<bool, juce::String>> byName; for (size_t i = 0; i < defs.size(); ++i) { auto& e = byName[defs[i]->id]; if (errors[i].empty()) e.first = true; else e.second = juce::String (errors[i]).upToFirstOccurrenceOf ("\n", false, false); }
         juce::String t ("# Modules that do not compile in Plugxoloti. Generated by: plxtest compile (PLX_FAILLIST)\n"); for (auto& [id, e] : byName) if (! e.first) t << id << "\t" << e.second << "\n"; juce::File::getCurrentWorkingDirectory().getChildFile (list).replaceWithText (t, false, false, "\n");
     }
-    if (const auto list = juce::SystemStats::getEnvironmentVariable ("PLX_REPORT", {}); list.isNotEmpty())      // every variant: file, id, uuid, partner id, partner uuid, reference attributes, error
+    if (const auto list = juce::SystemStats::getEnvironmentVariable ("PLX_REPORT", {}); list.isNotEmpty())      // every variant: file, id, uuid, partner ids, partner uuids, reference attributes, hardware, error, sample settings used
     {
-        juce::String t; for (size_t i = 0; i < defs.size(); ++i) { auto& d = *defs[i]; juce::StringArray refs; for (auto& a : d.attribs) if (a.kind == "objref") refs.add (a.name); t << d.file.getFullPathName().replaceCharacter ('\\', '/') << "\t" << d.id << "\t" << d.uuid << "\t" << (partner[i] ? partner[i]->id + "\t" + partner[i]->uuid : juce::String ("\t")) << "\t" << refs.joinIntoString ("|") << "\t" << (d.needsHardware() ? "hardware" : "") << "\t" << juce::String::fromUTF8 (errors[i].c_str()).trim().replaceCharacters ("\t\r\n", "  ~") << "\n"; }
+        auto names = [] (const std::vector<ModuleDef::Ptr>& v, juce::String ModuleDef::* field) { juce::StringArray a; for (auto& x : v) a.add ((*x).*field); return a.joinIntoString ("|"); };
+        juce::String t; for (size_t i = 0; i < defs.size(); ++i) { auto& d = *defs[i]; juce::StringArray refs; for (auto& a : d.attribs) if (a.kind == "objref") refs.add (a.name); t << d.file.getFullPathName().replaceCharacter ('\\', '/') << "\t" << d.id << "\t" << d.uuid << "\t" << names (partner[i], &ModuleDef::id) << "\t" << names (partner[i], &ModuleDef::uuid) << "\t" << refs.joinIntoString ("|") << "\t" << (d.needsHardware() ? "hardware" : "") << "\t" << juce::String::fromUTF8 (errors[i].c_str()).trim().replaceCharacters ("\t\r\n", "  ~") << "\t" << settings[i] << "\n"; }
         juce::File::getCurrentWorkingDirectory().getChildFile (list).replaceWithText (t, false, false, "\n");
     }
     int ok = 0; std::map<std::string, std::pair<int, std::string>> kinds;
@@ -156,6 +176,48 @@ static int cvTest (const juce::String& role, double seconds)
     return tx || moving > 0 ? 0 : 1;
 }
 
+// Runs every module that compiles, together with the modules it refers to: alone, with ordinary signals at all inlets, with extreme ones. Prints before each step, so a crash or a hang has a name.
+#if JUCE_WINDOWS
+extern "C" __declspec (dllimport) void* __stdcall AddVectoredExceptionHandler (unsigned long, long (__stdcall*) (void*));
+static long __stdcall printFault (void* info)      // EXCEPTION_POINTERS
+{
+    struct Record { unsigned long code, flags; Record* next; void* address; unsigned long count; unsigned long long info[15]; }; auto* r = *static_cast<Record**> (info);
+    if (r->code == 0xc0000005) { std::printf ("FAULT %s %llx\n", r->info[0] == 1 ? "write" : r->info[0] == 0 ? "read" : "execute", r->info[1]); std::fflush (stdout); } return 0;
+}
+#endif
+static int runModules (const juce::File& report, int first, int last, const juce::StringArray& roots)
+{
+    auto lib = std::make_shared<Library>(); for (auto& r : roots) lib->addFolder (juce::File::getCurrentWorkingDirectory().getChildFile (r), true);
+   #if JUCE_WINDOWS
+    AddVectoredExceptionHandler (1, printFault);
+   #endif
+    std::map<juce::String, juce::StringArray> rows; juce::Array<juce::StringArray> list; for (auto& l : juce::StringArray::fromLines (report.loadFileAsString())) if (auto f = juce::StringArray::fromTokens (l, "\t", {}); f.size() > 8) { rows[f[2].isEmpty() ? f[1] : f[2]] = f; list.add (f); }
+    const auto xml = juce::parseXML (R"XML(<obj.normal id="signals" uuid="plxtest-signals"><inlets/><outlets><frac32 name="f"/><int32 name="i"/><bool32 name="b"/><frac32buffer name="a"/><charptr32 name="s"/></outlets><displays/><params/><attribs><spinner name="mode" MinValue="1" MaxValue="2" DefaultValue="1"/></attribs>
+<code.declaration><![CDATA[uint32_t n,h; char text[16];]]></code.declaration><code.init><![CDATA[n=0;h=1;strcpy(&text[0],"test.txt");]]></code.init>
+<code.krate><![CDATA[int k; n++; if((n&31)==0) h=h*1664525u+1013904223u; if(attr_mode==1){outlet_f=(int32_t)(h>>6);outlet_i=(n>>6)&3;}else{outlet_f=(int32_t)h>>4;outlet_i=(int)((n>>4)%129)-1;} outlet_b=(n>>5)&1; outlet_s=text; for(k=0;k<BUFSIZE;k++) outlet_a[k]=(int32_t)((n*16+k)*2654435761u)>>(attr_mode==1?6:4);]]></code.krate></obj.normal>)XML");
+    const ModuleDef::Ptr signals = ModuleDef::parse (*xml, "", {}); if (! signals) return 1;
+    for (int i = first; i < juce::jmin (last, list.size()); ++i)
+    {
+        const auto& row = list.getReference (i); if (row[7].isNotEmpty()) continue; auto def = lib->find (row[1], row[2], {}); if (! def || def->needsHardware()) continue;
+        std::function<juce::String (PatchDoc&, const juce::StringArray&, int, int)> place = [&] (PatchDoc& p, const juce::StringArray& r, int depth, int phase) -> juce::String
+        {
+            auto d = lib->find (r[1], r[2], {}); if (! d) return {}; NodeDoc n; n.type = d->id; n.uuid = d->uuid; n.name = "m" + juce::String ((int) p.nodes.size()) + "_" + juce::String (depth); n.x = 1000 - 100 * depth; n.y = 1000 - 100 * depth + (int) p.nodes.size(); for (auto& [k, v] : sampleSettings (*d, r[8].getIntValue())) n.attribs[k] = v;
+            const auto uuids = juce::StringArray::fromTokens (r[4], "|", {}), ids = juce::StringArray::fromTokens (r[3], "|", {}); int k = 0; const auto me = n.name;
+            for (auto& a : d->attribs) if (a.kind == "objref") { const auto key = uuids[k].isEmpty() ? ids[k] : uuids[k]; ++k; if (auto it = rows.find (key); it != rows.end() && depth < 4) n.attribs[a.name] = place (p, it->second, depth + 1, 0); }
+            if (phase == 2) for (size_t q = 0; q < d->params.size(); ++q) if (d->params[q].isFrac()) n.params[d->params[q].name] = (q & 1) ? (d->params[q].isSigned() ? -64.0 : 0.0) : 64.0;
+            p.nodes.push_back (n); return me;
+        };
+        for (int phase = 0; phase < 3; ++phase)
+        {
+            std::cout << "START " << i << " " << phase << " " << row[1] << std::endl; auto doc = std::make_shared<PatchDoc>(); const auto me = place (*doc, row, 0, phase);
+            if (phase > 0) { NodeDoc g; g.kind = NodeDoc::Embedded; g.type = "patch/object"; g.name = "signals"; g.embedded = signals; g.attribs["mode"] = juce::String (phase); doc->nodes.push_back (g); static const char* const outs[] = { "b", "i", "f", "a", "s" }; for (auto& in : def->inlets) doc->wires.push_back ({ "signals", outs[(int) in.type], me, in.name }); }
+            Engine e (lib); e.codeApproved = [] (const juce::String&) { return true; }; const auto r = e.build (doc); if (phase == 0 && ! r.errors.empty()) std::cout << "ERROR " << i << " " << r.errors.begin()->second.replaceCharacters ("\r\n", "  ").substring (0, 200) << std::endl; if (phase == 1 && ! r.errors.empty()) std::cout << "ERROR1 " << i << " " << r.errors.begin()->second.replaceCharacters ("\r\n", "  ").substring (0, 200) << std::endl;
+            float in[16], L[16], R[16]; for (int b = 0; b < 400; ++b) { if (b % 100 == 1) e.midiIn (0x90, 60, 100); if (b % 100 == 60) e.midiIn (0x80, 60, 0); if (b % 100 == 2) e.midiIn (0xb0, 74, 90); for (int k = 0; k < 16; ++k) in[k] = 0.4f * std::sin ((float) (b * 16 + k) * 0.03f); e.processBlock (in, in, L, R); }
+        }
+        std::cout << "OK " << i << std::endl;
+    }
+    std::cout << "END" << std::endl; return 0;
+}
 int main (int argc, char** argv)
 {
     initRuntimeTables(); if (auto c = juce::SystemStats::getEnvironmentVariable ("PLX_SDCARD", {}); c.isNotEmpty()) HostOS::setSdCard (juce::File (c)); juce::StringArray a; for (int i = 1; i < argc; ++i) a.add (juce::String::fromUTF8 (argv[i]));
@@ -163,11 +225,15 @@ int main (int argc, char** argv)
     if (a.size() > 2 && a[0] == "source")   // source <module id> <objects folder>...: the C code a module becomes
     {
         const auto id = a[1]; a.removeRange (0, 2); Library l; for (auto& r : a) l.addFolder (juce::File::getCurrentWorkingDirectory().getChildFile (r.trimCharactersAtStart ("?")), ! r.startsWithChar ('?'));
-        for (auto& d : l.variants (id)) { std::map<juce::String, CodeGen::Ref> refs; if (const auto p = juce::SystemStats::getEnvironmentVariable ("PLX_PARTNER", {}); p.isNotEmpty()) for (auto& at : d->attribs) if (at.kind == "objref") refs[at.name] = { l.find (p, {}, {}).get(), {} };
+        for (auto& d : l.variants (id)) { std::map<juce::String, CodeGen::Ref> refs; if (const auto p = juce::SystemStats::getEnvironmentVariable ("PLX_PARTNER", {}); p.isNotEmpty()) { const auto ids = juce::StringArray::fromTokens (p, "|", {}); int k = 0; for (auto& at : d->attribs) if (at.kind == "objref") refs[at.name] = { l.find (ids[juce::jmin (k++, ids.size() - 1)], {}, {}).get(), {} }; }
             auto g = CodeGen::generate (*d, {}, refs, { {"attr_midichannel","0"},{"attr_mididevice","0"},{"attr_midiport","0"},{"attr_poly","1"} }, 1); std::cout << "// " << d->id << " " << d->uuid << " " << g.error << "\n" << g.source << "\n"; }
         return 0;
     }
     if (a.size() > 1 && a[0] == "compile") { a.remove (0); return compileAll (a); }
+    if (a.size() > 4 && a[0] == "run")      // run <report written by "compile" with PLX_REPORT> <first> <last> <objects folder>...
+    {
+        int rc = 0; const auto report = juce::File::getCurrentWorkingDirectory().getChildFile (a[1]); const int first = a[2].getIntValue(), last = a[3].getIntValue(); a.removeRange (0, 4); { Worker w ([&] { rc = runModules (report, first, last, a); }); w.waitForThreadToExit (-1); } return rc;
+    }
     if (a.size() > 3 && a[0] == "render")   // render <file listing library folders> <wav dir or -> <patch>... | @<file listing patches>
     {
         int rc = 0; const juce::File roots = juce::File::getCurrentWorkingDirectory().getChildFile (a[1]); const juce::File out = a[2] == "-" ? juce::File() : juce::File::getCurrentWorkingDirectory().getChildFile (a[2]);

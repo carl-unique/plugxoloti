@@ -716,6 +716,7 @@ static void item_tab_remove (MIR_context_t ctx, MIR_item_t item) {
 
 static void init_module (MIR_context_t ctx, MIR_module_t m, const char *name) {
   m->data = NULL;
+  m->data_arena = m->data_next = NULL;
   m->last_temp_item_num = 0;
   m->name = get_ctx_str (ctx, name);
   DLIST_INIT (MIR_item_t, m->items);
@@ -864,6 +865,7 @@ static void remove_module (MIR_context_t ctx, MIR_module_t module, int free_modu
     remove_item (ctx, item);
   }
   if (module->data != NULL) bitmap_destroy (module->data);
+  if (module->data_arena != NULL) MIR_free (ctx->alloc, module->data_arena);
   if (free_module_p) MIR_free (ctx->alloc, module);
 }
 
@@ -1852,12 +1854,17 @@ static MIR_item_t load_bss_data_section (MIR_context_t ctx, MIR_item_t item, int
         break;
     if (section_size % 8 != 0)
       section_size += 8 - section_size % 8; /* we might use 64-bit copying of data */
+    if (!first_only_p && item->module->data_next != NULL) { /* Plugxoloti change */
+      item->addr = item->module->data_next;
+      item->module->data_next += (section_size + 15) / 16 * 16;
+    } else {
     if ((item->addr = MIR_malloc (ctx->alloc, section_size)) == NULL) {
       name = MIR_item_name (ctx, item);
       MIR_get_error_func (ctx) (MIR_alloc_error, "Not enough memory to allocate data/bss %s",
                                 name == NULL ? "" : name);
     }
     item->section_head_p = TRUE;
+    }
   }
   /* Set up section memory: */
   for (last_item = item, curr_item = item, addr = item->addr;
@@ -1954,6 +1961,23 @@ static void link_module_lrefs (MIR_context_t ctx, MIR_module_t m) {
 void MIR_load_module (MIR_context_t ctx, MIR_module_t m) {
   int lref_p = FALSE;
   mir_assert (m != NULL);
+  /* Plugxoloti change: all data of a module lies in one block with free space around it, like the
+     variables of an object on the board. Modules written for the board sometimes write a little
+     beyond an array; that must not hit the memory of the host. */
+  if (m->data_arena == NULL) {
+    size_t total = 0;
+    for (MIR_item_t item = DLIST_HEAD (MIR_item_t, m->items); item != NULL; item = DLIST_NEXT (MIR_item_t, item)) {
+      if (item->item_type == MIR_bss_item) total += item->u.bss->len;
+      else if (item->item_type == MIR_data_item) total += item->u.data->nel * _MIR_type_size (ctx, item->u.data->el_type);
+      else if (item->item_type != MIR_ref_data_item && item->item_type != MIR_lref_data_item && item->item_type != MIR_expr_data_item) continue;
+      total += 32; /* a reference, or rounding */
+    }
+    /* A module with tables gets more space: untouched pages of a big block cost only addresses. */
+    size_t before = total < 4096 ? 4096 : 256 << 10, after = total < 4096 ? 65536 : 2 << 20;
+    if ((m->data_arena = MIR_calloc (ctx->alloc, 1, before + total + after)) == NULL)
+      MIR_get_error_func (ctx) (MIR_alloc_error, "Not enough memory to allocate the data of a module");
+    m->data_next = m->data_arena + before;
+  }
   for (MIR_item_t item = DLIST_HEAD (MIR_item_t, m->items); item != NULL;
        item = DLIST_NEXT (MIR_item_t, item)) {
     MIR_item_t first_item = item;

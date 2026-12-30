@@ -1,0 +1,812 @@
+Not in Plugxoloti's library
+===========================
+These files exist in the original repositories (see SOURCES.txt). They are left out because they do not load completely here or because they crash.
+"Missing" means that the patch uses a module that is in none of these repositories, or only under another name.
+
+254 modules and their headers
+----------
+
+Needs the C++ headers in the lib folder of its repository, which cannot be translated yet:
+    community/aeolian_ctl.axo
+    community/aeolian_harp.axo
+    community/braids_osc.axo
+    community/colony_ctl.axo
+    community/colony_voices.axo
+    community/dev/aeolian_cycles.axo
+    community/dev/colony_cycles.axo
+    community/dev/dexed_cycles.axo
+    community/dev/dream_cycles.axo
+    community/dev/duo_cycles.axo
+    community/dev/grains_bench.axo
+    community/dev/grit_cycles.axo
+    community/dev/grit_engine_prof.axo
+    community/dev/groove_cycles.axo
+    community/dev/groove_load_trace.axo
+    community/dev/howl_cycles.axo
+    community/dev/pads_cycles.axo
+    community/dev/plate_cycles.axo
+    community/dev/prism_cycles.axo
+    community/dev/probe.axo
+    community/dev/quartet_cycles.axo
+    community/dev/raw_cycles.axo
+    community/dev/sd_list.axo
+    community/dev/soliton_cycles.axo
+    community/dev/soliton_cycles2.axo
+    community/dev/strings_cycles.axo
+    community/dev/west_cycles.axo
+    community/dexed_bank.axo
+    community/dexed_ctl.axo
+    community/dexed_voices.axo
+    community/dream_ctl.axo
+    community/dream_voices.axo
+    community/duo_ctl.axo
+    community/duo_voice.axo
+    community/freak_voice.axo
+    community/fx_delay.axo
+    community/fx_delay_st.axo
+    community/fx_reverb.axo
+    community/grains_bank.axo
+    community/grains_ctl.axo
+    community/grains_voice.axo
+    community/grit_ctl.axo
+    community/grit_engine.axo
+    community/grit_kit.axo
+    community/groove_ctl.axo
+    community/groove_drums.axo
+    community/groove_kit.axo
+    community/groove_mix.axo
+    community/groove_synth.axo
+    community/howl_ctl.axo
+    community/howl_net.axo
+    community/launchkey_ctl.axo
+    community/pads_build.axo
+    community/pads_ctl.axo
+    community/pads_voices.axo
+    community/patch_switch.axo
+    community/plate_ctl.axo
+    community/plate_voices.axo
+    community/prism_ctl.axo
+    community/prism_voices.axo
+    community/quartet_ctl.axo
+    community/quartet_voices.axo
+    community/raw_ctl.axo
+    community/raw_voice.axo
+    community/soliton_ctl.axo
+    community/soliton_voice.axo
+    community/strings_ctl.axo
+    community/strings_voices.axo
+    community/west_ctl.axo
+    community/west_voices.axo
+
+Needs hardware or firmware of the board:
+    community/a_cap/MAX11300/AnalogIn.axo
+    community/a_cap/MAX11300/AnalogOut B.axo
+    community/a_cap/MAX11300/AnalogOut P.axo
+    community/a_cap/MAX11300/DigitalIn.axo
+    community/a_cap/MAX11300/DigitalOut.axo
+    community/a_cap/MAX11300/N8AnalogIn.axo
+    community/a_cap/MAX11300/N8AnalogOut B.axo
+    community/a_cap/MAX11300/N8AnalogOut P.axo
+    community/a_cap/MAX11300/N8DigitalIn.axo
+    community/a_cap/MAX11300/N8DigitalOut.axo
+    contrib/jt/debug_threads.axo
+    contrib/jt/link/audio.axo
+    contrib/tiar/fsr72/ctrl1.axo
+    factory/gpio/out/pwm t8.axo
+    factory/patch/axoremote.axo
+    factory/usb/mouse.axo
+    factory/wave/flashread interp.axo
+    factory/wave/sdbenchmark.axo
+
+Reads or writes memory that is not its own:
+    contrib/sss/osc/blepSlave2.axo
+    contrib/sss/osc/fm8xRandom.axo
+    contrib/sss/patt/ctrl16Rec.axo
+    contrib/sss/patt/ctrlRec16.axo
+    contrib/sss/reverb/fnd4Mod.axo
+
+Does not compile: "PARAM_INDEX_00_value" does not exist:
+    contrib/rbrt/old/dialmatrix 4 16.axo
+    contrib/rbrt/old/dialmatrix 8 16.axo
+    contrib/rbrt/old/dialmatrix 8 32.axo
+    contrib/rbrt/old/dialmatrix 8 64.axo
+
+Needs C++ templates that cannot be translated yet; refers to them by a path on the author's own computer:
+    community/AmpCabSendReturnEFX.axo
+    community/DeluxeVerbResponse.axo
+    community/pitchDelay.axo
+    community/pitchDelayMono.axo
+
+Works on the presets of the board:
+    contrib/azaxo/patch/preset_manager_t.axo
+    contrib/drj/patch/preset_manager.axo
+    contrib/drj/patch/preset_manager_threaded.axo
+
+Does not compile: "WAVE" does not exist:
+    contrib/rbrt/smplr/IO.axo
+    contrib/rbrt/testing/smplr save.axo
+
+Does not compile: "parent" does not exist:
+    contrib/rbrt/testing/math pow4.axo
+    contrib/rbrt/testing/math scale.axo
+
+Does not compile: syntax error on * (expected 'identifier'):
+    contrib/sss/wave/streamplay.axo
+    contrib/sss/wave/streamplayB.axo
+
+Does not compile: syntax error on ; (expected '<statement>'):
+    contrib/sss/fx/roomdelay.axo
+    contrib/sss/osc/sculptor.axo
+
+Measures the processor of the board:
+    community/dev/load_trace.axo
+    community/dev/sd_write_test.axo
+
+Does not compile: "" does not exist:
+    ksoloti/ksoloti/debug/sniffer.axo
+
+Does not compile: "BUSY" does not exist:
+    contrib/rbrt/testing/led row v u.axo
+
+Does not compile: "CEntries1" does not exist:
+    contrib/sss/seq/pianoroll.axo
+
+Does not compile: "Inlet_In6" does not exist:
+    contrib/azaxo/ctrl/rotator6In.axo
+
+Does not compile: "PARAM_INDEX_0_value" does not exist:
+    contrib/rbrt/old/dialmatrix 1 4.axo
+
+Does not compile: "W_LENGTH" does not exist:
+    contrib/rbrt/smplr/rec.axo
+
+Does not compile: "add" does not exist:
+    contrib/sss/test/sampleloader2.axo
+
+Does not compile: "inlet_i" does not exist:
+    contrib/azaxo/ctrl/SeaBoardSendMixer5OutSHScale.axo
+
+Does not compile: "m_currentSize" does not exist:
+    community/harpReso.axo
+
+Does not compile: "outlet_out6" does not exist:
+    contrib/tiar/math/mul6.axo
+
+Does not compile: "outlet_pow" does not exist:
+    contrib/sss/delay/quadMorph.axo
+
+Does not compile: "param_decay" does not exist:
+    contrib/sss/env/adDmod.axo
+
+Does not compile: "param_time" does not exist:
+    contrib/drj/delay/read32_interp_sync.axo
+
+Does not compile: Repeated item declaration tml_free:
+    contrib/jt/midi/play.axo
+
+Does not compile: subscripted value is neither array nor pointer:
+    contrib/tiar/osc/wf12/wf_12Harm.axo
+
+Does not compile: syntax error on ) (expected '<statement>'):
+    contrib/rbrt/testing/pp.axo
+
+Does not compile: syntax error on / or % (expected '<statement>'):
+    factory/sel/sel b 16 x2.axo
+
+Does not compile: syntax error on comparison op (expected 'identifier'):
+    ksoloti/ksoloti/table/saveload noclick.axo
+
+Does not compile: syntax error on struct (expected '<declarator>'):
+    contrib/tiar/fx/nestVerb.axo
+
+Does not compile: unfinished compound statement:
+    contrib/rbrt/old/loop_multi_stereo.axo
+
+Does not compile: variable size arrays are not supported:
+    contrib/sss/filter/neuronium.axo
+
+Needs the file streamer.h, which is not part of it:
+    contrib/rbrt/testing/fplay_s.axo
+
+Needs the file ui.h, which is not part of it:
+    contrib/tb/midi/ctrl/push.axo
+
+Never ends:
+    contrib/sptnk/looper/record speed.axo
+
+Only used by left-out modules:
+    community/a_cap/MAX11300/MAX11300.h
+    community/dev/grit_profile.h
+    contrib/jt/midi/tml.h
+    contrib/jt/midi/tml_impl.h
+    factory/wave/sdbenchmark.h
+    ksoloti/ksoloti/table/saveload_noclick.h
+    patches/community/ndlopes-github/lib/aeolian_ctl.h
+    patches/community/ndlopes-github/lib/aeolian_harp.h
+    patches/community/ndlopes-github/lib/braids_init.h
+    patches/community/ndlopes-github/lib/colony_ctl.h
+    patches/community/ndlopes-github/lib/colony_seq.h
+    patches/community/ndlopes-github/lib/colony_voice.h
+    patches/community/ndlopes-github/lib/dexed_bank_loader.h
+    patches/community/ndlopes-github/lib/dexed_ctl.h
+    patches/community/ndlopes-github/lib/dexed_library.h
+    patches/community/ndlopes-github/lib/dexed_presets.h
+    patches/community/ndlopes-github/lib/dexed_voices.h
+    patches/community/ndlopes-github/lib/dream_ctl.h
+    patches/community/ndlopes-github/lib/dream_gen.h
+    patches/community/ndlopes-github/lib/dream_voice.h
+    patches/community/ndlopes-github/lib/duo_ctl.h
+    patches/community/ndlopes-github/lib/duo_voice.h
+    patches/community/ndlopes-github/lib/freak_dsp.h
+    patches/community/ndlopes-github/lib/freak_voice.h
+    patches/community/ndlopes-github/lib/grains.h
+    patches/community/ndlopes-github/lib/grains_bank.h
+    patches/community/ndlopes-github/lib/grains_ctl.h
+    patches/community/ndlopes-github/lib/grains_loader.h
+    patches/community/ndlopes-github/lib/grains_voice.h
+    patches/community/ndlopes-github/lib/grit_ctl.h
+    patches/community/ndlopes-github/lib/grit_kit_loader.h
+    patches/community/ndlopes-github/lib/grit_seq.h
+    patches/community/ndlopes-github/lib/grit_voice.h
+    patches/community/ndlopes-github/lib/groove_ctl.h
+    patches/community/ndlopes-github/lib/groove_drums.h
+    patches/community/ndlopes-github/lib/groove_kit_loader.h
+    patches/community/ndlopes-github/lib/groove_mix.h
+    patches/community/ndlopes-github/lib/groove_prog.h
+    patches/community/ndlopes-github/lib/groove_seq.h
+    patches/community/ndlopes-github/lib/groove_synth.h
+    patches/community/ndlopes-github/lib/howl_ctl.h
+    patches/community/ndlopes-github/lib/howl_net.h
+    patches/community/ndlopes-github/lib/ladder_nl.h
+    patches/community/ndlopes-github/lib/launchkey_ctl.h
+    patches/community/ndlopes-github/lib/msfa.h
+    patches/community/ndlopes-github/lib/msfa_mki.h
+    patches/community/ndlopes-github/lib/pad_fft.h
+    patches/community/ndlopes-github/lib/pads_build.h
+    patches/community/ndlopes-github/lib/pads_build_board.h
+    patches/community/ndlopes-github/lib/pads_ctl.h
+    patches/community/ndlopes-github/lib/pads_voice.h
+    patches/community/ndlopes-github/lib/patch_pads.h
+    patches/community/ndlopes-github/lib/patch_switch.h
+    patches/community/ndlopes-github/lib/pde_fft.h
+    patches/community/ndlopes-github/lib/plate_ctl.h
+    patches/community/ndlopes-github/lib/plate_voice.h
+    patches/community/ndlopes-github/lib/preset_banks.h
+    patches/community/ndlopes-github/lib/preset_banks_board.h
+    patches/community/ndlopes-github/lib/preset_board.h
+    patches/community/ndlopes-github/lib/preset_store.h
+    patches/community/ndlopes-github/lib/prism_ctl.h
+    patches/community/ndlopes-github/lib/prism_engine.h
+    patches/community/ndlopes-github/lib/prism_fft.h
+    patches/community/ndlopes-github/lib/quartet_ctl.h
+    patches/community/ndlopes-github/lib/quartet_voice.h
+    patches/community/ndlopes-github/lib/raw_ctl.h
+    patches/community/ndlopes-github/lib/raw_voice.h
+    patches/community/ndlopes-github/lib/sd_files.h
+    patches/community/ndlopes-github/lib/soliton_ctl.h
+    patches/community/ndlopes-github/lib/soliton_field.h
+    patches/community/ndlopes-github/lib/soliton_voice.h
+    patches/community/ndlopes-github/lib/strings_ctl.h
+    patches/community/ndlopes-github/lib/strings_voice.h
+    patches/community/ndlopes-github/lib/wav.h
+    patches/community/ndlopes-github/lib/west_ctl.h
+    patches/community/ndlopes-github/lib/west_voice.h
+    patches/community/ndlopes-github/tests/click_metric.h
+    patches/community/ndlopes-github/tests/dexed_render.h
+    patches/community/ndlopes-github/tests/duo_ctl_ref.h
+    patches/community/ndlopes-github/tests/duo_osc_ref.h
+    patches/community/ndlopes-github/tests/grit_ref.h
+    patches/community/ndlopes-github/tests/groove_drums_ref.h
+    patches/community/ndlopes-github/tests/howl_ctl_ref.h
+    patches/community/ndlopes-github/tests/preset_test.h
+    patches/community/ndlopes-github/tests/quartet_set1.h
+    patches/community/ndlopes-github/tests/strings_ref.h
+    patches/community/ndlopes-github/third_party/braids/analog_oscillator.h
+    patches/community/ndlopes-github/third_party/braids/digital_oscillator.h
+    patches/community/ndlopes-github/third_party/braids/excitation.h
+    patches/community/ndlopes-github/third_party/braids/macro_oscillator.h
+    patches/community/ndlopes-github/third_party/braids/parameter_interpolation.h
+    patches/community/ndlopes-github/third_party/cmsis_fft/cmsis_cfft.h
+    patches/community/ndlopes-github/third_party/dexed_mki/EngineMkI.h
+    patches/community/ndlopes-github/third_party/msfa/aligned_buf.h
+    patches/community/ndlopes-github/third_party/msfa/controllers.h
+    patches/community/ndlopes-github/third_party/msfa/dx7note.h
+    patches/community/ndlopes-github/third_party/msfa/env.h
+    patches/community/ndlopes-github/third_party/msfa/exp2.h
+    patches/community/ndlopes-github/third_party/msfa/fm_core.h
+    patches/community/ndlopes-github/third_party/msfa/fm_op_kernel.h
+    patches/community/ndlopes-github/third_party/msfa/freqlut.h
+    patches/community/ndlopes-github/third_party/msfa/lfo.h
+    patches/community/ndlopes-github/third_party/msfa/libMTSClient.h
+    patches/community/ndlopes-github/third_party/msfa/pitchenv.h
+    patches/community/ndlopes-github/third_party/msfa/porta.h
+    patches/community/ndlopes-github/third_party/msfa/sin.h
+    patches/community/ndlopes-github/third_party/msfa/synth.h
+    patches/community/ndlopes-github/third_party/msfa/tuning.h
+    patches/community/scjurgen/AllPassBuffersizes.h
+    patches/community/scjurgen/BiquadOptimized.h
+    patches/community/scjurgen/board.h
+    patches/community/scjurgen/FeedbackRing.h
+    patches/community/scjurgen/FilterBiquad.h
+    patches/community/scjurgen/FilterChain.h
+    patches/community/scjurgen/FilterSet.h
+    patches/community/scjurgen/PitchDelay.h
+
+342 patches, sub-patches (.axs) and help patches (.axh)
+----------
+
+Uses left-out modules:
+    patches/community/ndlopes-github/patches/aeolian/aeolian_v1.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_00.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_01.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_02.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_03.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_04.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_05.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_06.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_07.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_08.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_09.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_10.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_11.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_12.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_13.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_14.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_15.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_16.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_17.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_18.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_19.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_20.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_21.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_22.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_23.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_24.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_25.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_26.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_27.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_28.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_29.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_30.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_31.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_32.axp
+    patches/community/ndlopes-github/patches/bench_braids/shape_33.axp
+    patches/community/ndlopes-github/patches/bench_colony/cycles.axp
+    patches/community/ndlopes-github/patches/bench_colony/full.axp
+    patches/community/ndlopes-github/patches/bench_colony/idle.axp
+    patches/community/ndlopes-github/patches/bench_colony/running.axp
+    patches/community/ndlopes-github/patches/bench_dexed/cycles.axp
+    patches/community/ndlopes-github/patches/bench_dexed/held8.axp
+    patches/community/ndlopes-github/patches/bench_dexed/held8_modern.axp
+    patches/community/ndlopes-github/patches/bench_dexed/noreverb_idle.axp
+    patches/community/ndlopes-github/patches/bench_dream/cycles.axp
+    patches/community/ndlopes-github/patches/bench_dream/dense.axp
+    patches/community/ndlopes-github/patches/bench_dream/full.axp
+    patches/community/ndlopes-github/patches/bench_dream/idle.axp
+    patches/community/ndlopes-github/patches/bench_duo/cycles.axp
+    patches/community/ndlopes-github/patches/bench_duo/idle.axp
+    patches/community/ndlopes-github/patches/bench_duo/keys2.axp
+    patches/community/ndlopes-github/patches/bench_duo/worst1.axp
+    patches/community/ndlopes-github/patches/bench_duo/worst2.axp
+    patches/community/ndlopes-github/patches/bench_grains/grains_00.axp
+    patches/community/ndlopes-github/patches/bench_grains/grains_08.axp
+    patches/community/ndlopes-github/patches/bench_grains/grains_16.axp
+    patches/community/ndlopes-github/patches/bench_grains/grains_32.axp
+    patches/community/ndlopes-github/patches/bench_grains/mem_ccm.axp
+    patches/community/ndlopes-github/patches/bench_grains/part_b_reverb.axp
+    patches/community/ndlopes-github/patches/bench_grains/part_c_delay_st.axp
+    patches/community/ndlopes-github/patches/bench_grains/part_d_voice_idle.axp
+    patches/community/ndlopes-github/patches/bench_grains/part_e_ctl.axp
+    patches/community/ndlopes-github/patches/bench_grit/cycles.axp
+    patches/community/ndlopes-github/patches/bench_grit/grit_idle.axp
+    patches/community/ndlopes-github/patches/bench_grit/grit_palm_prof.axp
+    patches/community/ndlopes-github/patches/bench_grit/grit_play.axp
+    patches/community/ndlopes-github/patches/bench_grit/grit_stress.axp
+    patches/community/ndlopes-github/patches/bench_grit/grit_stress_prof.axp
+    patches/community/ndlopes-github/patches/bench_grit/grit_worst.axp
+    patches/community/ndlopes-github/patches/bench_grit/grit_worst_prof.axp
+    patches/community/ndlopes-github/patches/bench_groove/bank2.axp
+    patches/community/ndlopes-github/patches/bench_groove/bank2_worst.axp
+    patches/community/ndlopes-github/patches/bench_groove/beat.axp
+    patches/community/ndlopes-github/patches/bench_groove/beat_worst.axp
+    patches/community/ndlopes-github/patches/bench_groove/cycles.axp
+    patches/community/ndlopes-github/patches/bench_groove/prog_worst.axp
+    patches/community/ndlopes-github/patches/bench_groove/trace_bank2_worst.axp
+    patches/community/ndlopes-github/patches/bench_howl/cycles.axp
+    patches/community/ndlopes-github/patches/bench_howl/full.axp
+    patches/community/ndlopes-github/patches/bench_howl/idle.axp
+    patches/community/ndlopes-github/patches/bench_misc/b_3voices_harmonics.axp
+    patches/community/ndlopes-github/patches/bench_pads/cycles.axp
+    patches/community/ndlopes-github/patches/bench_pads/held8.axp
+    patches/community/ndlopes-github/patches/bench_pads/restrike.axp
+    patches/community/ndlopes-github/patches/bench_plate/bowed.axp
+    patches/community/ndlopes-github/patches/bench_plate/cycles.axp
+    patches/community/ndlopes-github/patches/bench_plate/idle.axp
+    patches/community/ndlopes-github/patches/bench_plate/roll.axp
+    patches/community/ndlopes-github/patches/bench_plate/struck.axp
+    patches/community/ndlopes-github/patches/bench_plate/worst.axp
+    patches/community/ndlopes-github/patches/bench_prism/cycles.axp
+    patches/community/ndlopes-github/patches/bench_prism/full.axp
+    patches/community/ndlopes-github/patches/bench_prism/idle.axp
+    patches/community/ndlopes-github/patches/bench_prism/remap.axp
+    patches/community/ndlopes-github/patches/bench_quartet/chord.axp
+    patches/community/ndlopes-github/patches/bench_quartet/chord_all.axp
+    patches/community/ndlopes-github/patches/bench_quartet/chord_res1.axp
+    patches/community/ndlopes-github/patches/bench_quartet/cycles.axp
+    patches/community/ndlopes-github/patches/bench_quartet/idle.axp
+    patches/community/ndlopes-github/patches/bench_raw/cycles.axp
+    patches/community/ndlopes-github/patches/bench_raw/full_p1.axp
+    patches/community/ndlopes-github/patches/bench_raw/full_p4.axp
+    patches/community/ndlopes-github/patches/bench_raw/full_p5.axp
+    patches/community/ndlopes-github/patches/bench_raw/part_a_no_voice.axp
+    patches/community/ndlopes-github/patches/bench_raw/part_b_voice_only.axp
+    patches/community/ndlopes-github/patches/bench_raw/probe_c3.axp
+    patches/community/ndlopes-github/patches/bench_soliton/a_one_soliton.axp
+    patches/community/ndlopes-github/patches/bench_soliton/b_one_shock.axp
+    patches/community/ndlopes-github/patches/bench_soliton/c_one_chaos.axp
+    patches/community/ndlopes-github/patches/bench_soliton/cycles2.axp
+    patches/community/ndlopes-github/patches/bench_soliton/cycles_ROGUE.axp
+    patches/community/ndlopes-github/patches/bench_soliton/cycles_SOLITON.axp
+    patches/community/ndlopes-github/patches/bench_soliton/d_one_rogue.axp
+    patches/community/ndlopes-github/patches/bench_soliton/e_three_soliton_fx.axp
+    patches/community/ndlopes-github/patches/bench_soliton/f_three_rogue_fx.axp
+    patches/community/ndlopes-github/patches/bench_soliton/g_zero_fx.axp
+    patches/community/ndlopes-github/patches/bench_soliton/probe_c3.axp
+    patches/community/ndlopes-github/patches/bench_strings/chord.axp
+    patches/community/ndlopes-github/patches/bench_strings/cycles.axp
+    patches/community/ndlopes-github/patches/bench_strings/full.axp
+    patches/community/ndlopes-github/patches/bench_strings/idle.axp
+    patches/community/ndlopes-github/patches/bench_strings/keys8.axp
+    patches/community/ndlopes-github/patches/bench_west/cycles.axp
+    patches/community/ndlopes-github/patches/bench_west/held4.axp
+    patches/community/ndlopes-github/patches/colony/colony_v1.axp
+    patches/community/ndlopes-github/patches/dev/aeolian_cycles.axp
+    patches/community/ndlopes-github/patches/dev/aeolian_probe.axp
+    patches/community/ndlopes-github/patches/dev/chain/a_chain_note.axp
+    patches/community/ndlopes-github/patches/dev/chain/b_chain_silent.axp
+    patches/community/ndlopes-github/patches/dev/grains_autoplay.axp
+    patches/community/ndlopes-github/patches/dev/grains_autoplay_dense.axp
+    patches/community/ndlopes-github/patches/dev/groove_autoplay.axp
+    patches/community/ndlopes-github/patches/dev/groove_autoplay_beat.axp
+    patches/community/ndlopes-github/patches/dev/groove_autoplay_prog.axp
+    patches/community/ndlopes-github/patches/dev/preset_load.axp
+    patches/community/ndlopes-github/patches/dev/preset_restore.axp
+    patches/community/ndlopes-github/patches/dev/preset_save.axp
+    patches/community/ndlopes-github/patches/dev/probe_voice.axp
+    patches/community/ndlopes-github/patches/dev/sd_list.axp
+    patches/community/ndlopes-github/patches/dev/switch_test.axp
+    patches/community/ndlopes-github/patches/dexed/dexed_v1.axp
+    patches/community/ndlopes-github/patches/dream/dream_v1.axp
+    patches/community/ndlopes-github/patches/duo/duo_v1.axp
+    patches/community/ndlopes-github/patches/freak/freak_v0.axp
+    patches/community/ndlopes-github/patches/freak/freak_v1.axp
+    patches/community/ndlopes-github/patches/grains/grains_v1.axp
+    patches/community/ndlopes-github/patches/grit/grit_v1.axp
+    patches/community/ndlopes-github/patches/groove/groove_v1.axp
+    patches/community/ndlopes-github/patches/howl/howl_v1.axp
+    patches/community/ndlopes-github/patches/pads/pads_v1.axp
+    patches/community/ndlopes-github/patches/plate/plate_v1.axp
+    patches/community/ndlopes-github/patches/prism/prism_v1.axp
+    patches/community/ndlopes-github/patches/quartet/quartet_v1.axp
+    patches/community/ndlopes-github/patches/raw/raw_v1.axp
+    patches/community/ndlopes-github/patches/soliton/soliton_v1.axp
+    patches/community/ndlopes-github/patches/strings/strings_v1.axp
+    patches/community/ndlopes-github/patches/westcoast/westcoast_v1.axp
+
+A setting names an object that is not there:
+    contrib/matroe/midi looper/midi looper help.axh
+    contrib/mtyas/delay/long-delay2.axs
+    contrib/tiar/PIW/disharm.axh
+    factory/table/table.axh
+    ksoloti/ksoloti/string/frac2string.axh
+    ksoloti/ksoloti/string/int2string_float2string.axh
+    ksoloti/ksoloti/table/table.axh
+    patches/community/sabeiro/effetti_debug.axp
+    patches/community/sabeiro/synth_switch.axp
+    patches/contrib/gao/dev/beatslicer.axp
+    patches/contrib/js/js_granulator_demo.axh
+    patches/contrib/matroe/midi looper.axp
+    patches/contrib/mtyas/messymix/amp.axp
+    patches/contrib/mtyas/messymix/blackbox/adapted for bad buttons/amon.axp
+    patches/contrib/mtyas/messymix/Sebti/synth1.axp
+    patches/contrib/mtyas/messymix/Syntmill/polysyn2.axp
+    patches/contrib/mtyas/messymix/tests/brecpoly.axh
+    patches/ksoloti/demos/gills/matroe/gills_supergran.axp
+    patches/ksoloti/utility/big genes/patch/branch manager.axp
+    patches/ksoloti/utility/gills/patch/branch manager.axp
+
+Module "sequencer2" is missing:
+    patches/contrib/mtyas/messymix/beatmachine.axp
+    patches/contrib/mtyas/messymix/blackbox/beat1.axp
+    patches/contrib/mtyas/messymix/blackbox/withmenu/beat1.axp
+    patches/contrib/mtyas/messymix/blackbox/withmenu/blip2.axp
+    patches/contrib/mtyas/messymix/blackbox/withmenu/melody1.axp
+    patches/contrib/mtyas/messymix/melodicblackbox.axp
+    patches/contrib/mtyas/messymix/Sebti/seq1.axp
+    patches/contrib/mtyas/messymix/Syntmill/Fun patches for axo1/talking synth.axh
+    patches/contrib/mtyas/messymix/Syntmill/noise1.axp
+    patches/contrib/mtyas/messymix/Syntmill/talk1.axp
+    patches/contrib/mtyas/messymix/Zaquencer setup/with yellow and touchboard/drums1.axp
+    patches/contrib/mtyas/messymix/Zaquencer setup/with yellow and touchboard/with menu/drums1.axp
+    patches/contrib/mtyas/messymix/Zaquencer setup/with yellow and touchboard/with menu/drums2.axp
+
+Own code: needs hardware or firmware of the board:
+    community/a_cap/MAX11300/MAX11300.axh
+    community/a_cap/MAX11300/N8MAX11300.axh
+    contrib/tiar/fsr72/ctrl1.axh
+    contrib/tiar/fsr72/ctrl1.axp
+    factory/gpio/out/pwm.axh
+    factory/usb/mouse.axh
+    ksoloti/ksoloti/big genes/led big genes.axh
+    ksoloti/ksoloti/big genes/test all big genes.axh
+    ksoloti/ksoloti/gills/led gills.axh
+    ksoloti/ksoloti/gills/test all gills.axh
+    patches/contrib/euxo/beta/serial midi object test.axp
+    patches/tutorials/23_stretcher.axp
+
+A cable leads to a port that does not exist:
+    contrib/rbrt/testing/ldrive new.axp
+    contrib/rbrt/testing/loop_multi_testing.axp
+    contrib/rbrt/testing/tempodelle.axp
+    patches/contrib/gao/Beatslicer_Demo.axp
+    patches/contrib/gao/dev/beatslicer_mono_float_help.axp
+    patches/contrib/mtyas/messymix/blackbox/politic1.axp
+    patches/contrib/mtyas/messymix/NEW KOURGANE BAND/biscuitage.axp
+    patches/contrib/mtyas/messymix/pysicalbartest.axp
+    patches/contrib/sss/DEMO/arpeggio sort and pattern modules.axp
+
+Module "dirac" is missing:
+    patches/contrib/mtyas/messymix/Ribbon/multiosc.axp
+    patches/contrib/mtyas/messymix/Ribbon/with menu/multios2.axp
+    patches/contrib/mtyas/messymix/Ribbon/with menu/multiosc.axp
+    patches/contrib/mtyas/messymix/Ribbon/with screen/latapy.axp
+    patches/contrib/mtyas/messymix/Ribbon/with screen/latapy2.axp
+    patches/contrib/mtyas/messymix/Ribbon/with screen/multios2.axp
+    patches/contrib/mtyas/messymix/Ribbon/with screen/multiosc.axp
+    patches/contrib/mtyas/messymix/Ribbon/with screen/sample2.axp
+
+Module "sequencer" is missing:
+    patches/contrib/mtyas/messymix/bigmono2bis.axp
+    patches/contrib/mtyas/messymix/Sebti/Sequencer1.axp
+    patches/contrib/mtyas/messymix/seqdrumtry.axp
+    patches/contrib/mtyas/messymix/sequencer lines.axp
+    patches/contrib/mtyas/messymix/Syntmill/bigmono1bis.axp
+    patches/contrib/mtyas/messymix/Syntmill/bigmono2.axp
+    patches/contrib/mtyas/messymix/Syntmill/bigmono2tri.axp
+    patches/contrib/mtyas/messymix/yellowbox/sequences.axp
+
+Uses the left-out guitar amp or pitch delay, or their code:
+    patches/community/scjurgen/axoloti-amp-plate-midimix.axp
+    patches/community/scjurgen/axoloti-amp-plate-new.axp
+    patches/community/scjurgen/axoloti-amp-plate-reduced.axp
+    patches/community/scjurgen/axoloti-amp-plate-shimmer-1.0.1.axp
+    patches/community/scjurgen/axoloti-amp-plate-shimmer-harp.axp
+    patches/community/scjurgen/axoloti-amp-plate-shimmer-ok.axp
+    patches/community/scjurgen/axoloti-amp-plate-shimmer.axp
+    patches/community/scjurgen/axoloti-amp-plate.axp
+
+Module "mutelights" is missing; module "reclights" is missing:
+    patches/contrib/mtyas/messymix/4looper2.axp
+    patches/contrib/mtyas/messymix/DUO setup/looper4black.axp
+    patches/contrib/mtyas/messymix/Nantes/yellowbox.axp
+    patches/contrib/mtyas/messymix/Sebti/drumseqakaitest.axp
+    patches/contrib/mtyas/messymix/Syntmill/looper2.axp
+    patches/contrib/mtyas/messymix/Syntmill/looper4.axp
+    patches/contrib/mtyas/messymix/yellowbox/looper4.axp
+
+Module "yellow" is missing:
+    patches/contrib/mtyas/messymix/soundfreeze.axp
+    patches/contrib/mtyas/messymix/yellowbox/with screen/BSP1.axp
+    patches/contrib/mtyas/messymix/yellowbox/with screen/menu.axp
+    patches/contrib/mtyas/messymix/yellowbox/with screen/tests/Zaquencer1.axp
+    patches/contrib/mtyas/messymix/yellowbox/with screen/zaq1.axp
+    patches/contrib/mtyas/messymix/yellowbox/with screen/zaq4.axp
+    patches/contrib/mtyas/messymix/yellowbox/with screen/zaq5.axp
+
+Own code: does not compile: syntax error on struct (expected '<declarator>'):
+    contrib/tiar/dist/fractalIII_fat.axh
+    contrib/tiar/filter/APChain.axh
+    contrib/tiar/kfunc/fraXOR3.axh
+    contrib/tiar/kfunc/fraXOR_wind.axh
+    patches/contrib/tiar/synths/1976Split.axp
+    patches/contrib/tiar/synths/Split Lead.axp
+
+Uses left-out modules; own code: measures the processor of the board:
+    patches/community/ndlopes-github/patches/bench_grit/grit_idle_trace.axp
+    patches/community/ndlopes-github/patches/bench_grit/grit_palm_trace.axp
+    patches/community/ndlopes-github/patches/bench_grit/grit_stress_trace.axp
+    patches/community/ndlopes-github/patches/bench_grit/grit_worst_trace.axp
+    patches/community/ndlopes-github/patches/dev/sd_write_test.axp
+
+Module "reclights" is missing; module "mutelights" is missing:
+    patches/contrib/mtyas/messymix/Syntmill/looper6.axp
+    patches/contrib/mtyas/messymix/Zaragoza/zaragoza/zara2.axp
+    patches/contrib/mtyas/messymix/Zaragoza/zaraxo2bis.axp
+    patches/contrib/mtyas/messymix/Zaragoza/zaraxo2other.axp
+
+Own code: does not compile: "PARAM_INDEX_00_value" does not exist:
+    patches/contrib/mtyas/messymix/matrixwithmemory.axp
+    patches/contrib/rbrt/dialmatrix 4 16.axp
+    patches/contrib/rbrt/dialmatrix 8 16.axp
+    patches/contrib/rbrt/dialmatrix 8 32.axp
+
+Own code: works on the presets of the board:
+    patches/contrib/drj/demo/preset_manager_demo.axp
+    patches/contrib/drj/demo/preset_manager_demo.axs
+    patches/contrib/mtyas/messymix/presetberlin1.axp
+    patches/contrib/mtyas/messymix/Syntmill/polysyn3.axp
+
+Contains itself:
+    contrib/jaffa/table/table2h.axh
+    patches/contrib/mtyas/messymix/buch.axp
+    patches/contrib/mtyas/messymix/Syntmill/GM/GM7.axp
+
+Module "8voiceMidiSplit" is missing; a cable leads to a port that does not exist:
+    contrib/sss/midi/arpeggio.axs
+    contrib/sss/midi/arpeggio2.axs
+    patches/contrib/sss/DEMO/arpeggio.axs
+
+Module "inv cf1" is missing:
+    contrib/phi/mix/inv-+sm.axs
+    patches/contrib/phi/21.axp
+    patches/contrib/phi/shuphil1.axp
+
+Module "muls 12" is missing:
+    contrib/phi/harmony/matrixscaler f mux.axs
+    contrib/phi/harmony/matrixscaler f.axs
+    contrib/phi/harmony/scalerf.axs
+
+Module "mutelights" is missing:
+    patches/contrib/mtyas/messymix/Syntmill/looper4bis.axp
+    patches/contrib/mtyas/messymix/Syntmill/loopers/testlooper.axp
+    patches/contrib/mtyas/messymix/yellowbox/with screen/yellow1.axp
+
+Module "reclights" is missing:
+    patches/contrib/mtyas/messymix/small drum sequencer.axp
+    patches/contrib/mtyas/messymix/Syntmill/looper5.axp
+    patches/contrib/mtyas/messymix/Zaragoza/zaraxo2.axp
+
+Module "clockselect" is missing:
+    contrib/phi/clock/Tbclock9.axs
+    contrib/phi/clock/Tbclock91.axs
+
+Module "flashwaveplay~" is missing:
+    factory/reverb/satrev.axh
+    factory/reverb/schroeder_late_reverb.axh
+
+Module "mutelights" is missing; module "reclights" is missing; a cable leads to a port that does not exist:
+    patches/contrib/mtyas/messymix/Syntmill/looper3.axp
+    patches/contrib/mtyas/messymix/Syntmill/looperwithouttempo.axp
+
+Module "one_knob_env" is missing:
+    patches/contrib/mtyas/messymix/blackbox/TuringMidi.axp
+    patches/contrib/mtyas/messymix/springbox/patches/fmrandom.axp
+
+Module "sequencer_simple" is missing:
+    patches/contrib/mtyas/messymix/yellowbox/with screen/matt1.axp
+    patches/contrib/mtyas/messymix/yellowbox/with screen/matt1bis.axp
+
+Own code: does not compile: "NPEXCH" does not exist:
+    patches/contrib/ricard/p6/p6sawsynth.axp
+    patches/contrib/ricard/p6/p6test.axp
+
+The file is damaged:
+    patches/contrib/phi/Launchcontrol 8step sequencera.axp
+    patches/contrib/phi/Launchcontrolsequencer2.axp
+
+A cable leads to a port that does not exist; module "8voiceMidiSplit" is missing:
+    patches/contrib/sss/DEMO/arpeggio.axp
+
+A cable leads to a port that does not exist; module "range_counter" is missing:
+    patches/contrib/sss/DEMO/DEMO 6x Harm Oscillator.axp
+
+A setting names an object that is not there; a cable leads to a port that does not exist:
+    contrib/sss/synth/quneo warper.axs
+
+A setting names an object that is not there; own code: needs hardware or firmware of the board:
+    patches/ksoloti/demos/gills/matroe/gills_delay_v2.axp
+
+Module "ahd lin m x" is missing:
+    patches/demos/synth/screamvoice.axs
+
+Module "bd1" is missing:
+    patches/contrib/mtyas/messymix/drums.axp
+
+Module "clockmulti" is missing:
+    patches/contrib/mtyas/messymix/Zaragoza/yellowbox.axp
+
+Module "comment" is missing:
+    factory/patch/comment.axh
+
+Module "counterminmax" is missing:
+    contrib/phi/math/oddeven.axh
+
+Module "dead chorus" is missing:
+    patches/contrib/mtyas/messymix/Bladerunneresq/bigpad1.axp
+
+Module "demux_b_16" is missing:
+    patches/contrib/mtyas/messymix/Elisynth/boite a noise/noizseq2.axp
+
+Module "eq5hqE" is missing:
+    contrib/tiar/osc/Steps/SevenSteps.axh
+
+Module "grain-player" is missing:
+    patches/contrib/mtyas/messymix/blackbox/adapted for bad buttons/grain-mill.axp
+
+Module "harpsivoice" is missing:
+    patches/contrib/janifr/synth/harpsipoly.axp
+
+Module "hipass~" is missing:
+    factory/dist/inf.axh
+
+Module "microscl" is missing; module "muls 12" is missing:
+    patches/contrib/phi/microscaler.axp
+
+Module "mutelights" is missing; module "reclights" is missing; a setting names an object that is not there:
+    patches/contrib/mtyas/messymix/Syntmill/loopers/oldlooper.axp
+
+Module "mux10" is missing:
+    patches/contrib/mtyas/messymix/Mellotron AxoControl OLED.axp
+
+Module "mux_b_16" is missing; module "automate1knob" is missing; module "mutelights" is missing:
+    patches/contrib/mtyas/messymix/yellowbox/with screen/dd1.axp
+
+Module "pedal_button" is missing; module "pedal_iterator" is missing; module "pedal_tap" is missing:
+    patches/community/sabeiro/effetti_violino.axp
+
+Module "rockafella" is missing; a setting names an object that is not there:
+    patches/contrib/mtyas/messymix/blackbox/adapted for bad buttons/rockafella.axh
+
+Module "sample_trigger" is missing:
+    patches/contrib/mtyas/messymix/jewharp.axp
+
+Module "sequencer" is missing; module "clockmulti" is missing:
+    patches/contrib/mtyas/messymix/yellowbox/livedrumseq1.axp
+
+Module "spring2" is missing:
+    patches/contrib/mtyas/messymix/springbox/test1.axp
+
+Module "sreduction" is missing:
+    patches/contrib/mtyas/messymix/blackbox/adapted for bad buttons/multidelays.axp
+
+Module "tablecombo3" is missing:
+    contrib/jaffa/sam/Sampler HELP.axh
+
+Module "test_annotations" is missing:
+    factory/patch/annotations.axh
+
+Module "the_band" is missing; module "arpeggiator_1" is missing; module "chord_machine_2" is missing:
+    patches/contrib/mtyas/messymix/Chord_and_Arpeggiator_example.axp
+
+Module "yellow" is missing; module "mutelights" is missing:
+    patches/contrib/mtyas/messymix/NEW KOURGANE BAND/yellow1.axp
+
+Module "zombie" is missing:
+    factory/patch/zombie2.axh
+
+Module "zombietype" is missing:
+    factory/patch/zombie.axh
+
+Own code: does not compile: "PARAM_INDEX_0_value" does not exist:
+    patches/contrib/rbrt/dialmatrix 1 4.axp
+
+Own code: does not compile: "PARAM_INDEX_c1_value" does not exist:
+    factory/script/param_automation.axh
+
+Own code: does not compile: "outlet_out" does not exist:
+    patches/contrib/mtyas/messymix/springbox/ideanotpatch.axp
+
+Own code: does not compile: Division by zero:
+    contrib/TSG/patch/polySpread.axh
+
+Own code: does not compile: import of undefined item plxref0_sin1:
+    contrib/tiar/PIW/disharmDoubling.axh
+
+Own code: does not compile: subscripted value is neither array nor pointer:
+    contrib/tiar/osc/wf12/wf_12Harm.axh
+
+Own code: does not compile: syntax error on comparison op (expected 'identifier'):
+    ksoloti/ksoloti/table/table saveload noclick.axh
+
+Uses fnd4Mod, which reads memory that is not its own:
+    contrib/sss/stomps/reverbMod.axs

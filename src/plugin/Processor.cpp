@@ -196,9 +196,9 @@ const ParamDef* PlugxolotiProcessor::findParam (const String& path, const String
 }
 int PlugxolotiProcessor::controlFor (const String& path, const String& param) const { for (auto& [i, c] : controls) for (auto& t : c.targets) if (t.path == path && t.param == param) return i; return -1; }
 void PlugxolotiProcessor::removeTarget (const String& path, const String& param) { for (auto& [i, c] : controls) std::erase_if (c.targets, [&] (auto& t) { return t.path == path && t.param == param; }); controlsChanged(); }
-float PlugxolotiProcessor::pinValue (int p) const { return std::atomic_ref<float> (const_cast<Engine&> (engine).hardware().pinIn[p]).load (std::memory_order_relaxed); }
-void PlugxolotiProcessor::setPin (int p, float v) { std::atomic_ref<float> (engine.hardware().pinIn[p]).store (juce::jlimit (0.0f, 1.0f, v), std::memory_order_relaxed); }
-bool PlugxolotiProcessor::lamp (int p) const { return std::atomic_ref<uint8_t> (const_cast<Engine&> (engine).hardware().pinOut[p]).load (std::memory_order_relaxed) != 0; }
+float PlugxolotiProcessor::pinValue (int p) const { return AtomicRef<float> (const_cast<Engine&> (engine).hardware().pinIn[p]).load (std::memory_order_relaxed); }
+void PlugxolotiProcessor::setPin (int p, float v) { AtomicRef<float> (engine.hardware().pinIn[p]).store (juce::jlimit (0.0f, 1.0f, v), std::memory_order_relaxed); }
+bool PlugxolotiProcessor::lamp (int p) const { return AtomicRef<uint8_t> (const_cast<Engine&> (engine).hardware().pinOut[p]).load (std::memory_order_relaxed) != 0; }
 void PlugxolotiProcessor::addTarget (int m, const String& path, const String& param)
 {
     if (path == "pin")

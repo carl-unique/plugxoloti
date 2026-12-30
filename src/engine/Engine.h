@@ -7,6 +7,19 @@
 #include <atomic>
 #include <functional>
 
+// std::atomic_ref, also where the standard library does not have it yet (libc++ of the Mac before version 19)
+#ifdef __cpp_lib_atomic_ref
+template <typename T> using AtomicRef = std::atomic_ref<T>;
+#else
+template <typename T> struct AtomicRef
+{
+    T& v; explicit AtomicRef (T& value) : v (value) {}
+    T load (std::memory_order = std::memory_order_seq_cst) const { T r; __atomic_load (&v, &r, __ATOMIC_SEQ_CST); return r; }
+    void store (T x, std::memory_order = std::memory_order_seq_cst) const { __atomic_store (&v, &x, __ATOMIC_SEQ_CST); }
+    T exchange (T x) const { T r; __atomic_exchange (&v, &x, &r, __ATOMIC_SEQ_CST); return r; }
+};
+#endif
+
 enum class ParamCurve { Integer, Signed, Unsigned, Decay, Linear, Gain16, SquareGain, Gain };
 struct Instance   // one compiled module (one per voice inside polyphonic sub-patches)
 {
@@ -25,7 +38,7 @@ struct Instance   // one compiled module (one per voice inside polyphonic sub-pa
     std::vector<int32_t> params;                     // final values, written by the message thread
     struct alignas (16) Slot { int32_t v[16] {}; };
     std::unique_ptr<Slot[]> outlets;
-    std::vector<std::vector<int32_t>> displays; std::vector<void*> displayPtrs;
+    std::vector<int32_t> displayMemory; std::vector<int> displaySizes; std::vector<void*> displayPtrs;      // side by side in one block with space around it, as on the board: some modules write past the end of one
 };
 
 struct Plan;

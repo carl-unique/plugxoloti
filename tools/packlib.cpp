@@ -7,7 +7,7 @@ int main (int argc, char** argv)
 {
     if (argc != 3) { std::cout << "packlib <library folder> <output.zip>\n"; return 1; }
     const auto cwd = juce::File::getCurrentWorkingDirectory(), lib = cwd.getChildFile (argv[1]), out = cwd.getChildFile (argv[2]);
-    juce::StringArray paths { "LICENSE", "SOURCES.txt", "unsupported.txt" };       // axoloti_sampler and anything else in the folder is not packed
+    juce::StringArray paths { "LICENSE", "SOURCES.txt", "EXCLUDED.txt", "unsupported.txt" };       // axoloti_sampler and anything else in the folder is not packed
     for (auto* d : { "plugxoloti", "factory", "ksoloti", "contrib", "community", "patches" })
         for (auto& f : juce::RangedDirectoryIterator (lib.getChildFile (d), true, "*", juce::File::findFiles)) if (! f.getFile().getFileName().endsWithChar ('~') && ! f.getFile().getFileName().startsWithChar ('.')) paths.add (f.getFile().getRelativePathFrom (lib).replaceCharacter ('\\', '/'));
     paths.sort (true); juce::String list; std::vector<juce::MemoryBlock> data ((size_t) paths.size()); size_t total = 0;

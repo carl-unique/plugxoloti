@@ -1,10 +1,16 @@
+#include "Braids.h"
+#include "Mutable.h"
 #include "Runtime.h"
 #include <cstdarg>
 #include <cstdio>
 #include "CvBus.h"
 #include "AudioLink.h"
 #include "HostOS.h"
+#include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
+#include <string>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -25,8 +31,11 @@ void* SdramPool::alloc (size_t n)
 {
     n = (n + 15) & ~size_t (15);
     if (used + n > limit) return nullptr;
-    blocks.push_back (std::make_unique<char[]> (n)); used += n;
-    return blocks.back().get();
+    // The board has one big memory: reading or writing beyond a block does no harm there. Untouched pages of a big block cost only addresses.
+    const bool large = blocks.size() < 8; const size_t before = large ? 256 << 10 : 4096, after = large ? 2 << 20 : 65536;
+    auto* p = static_cast<char*> (std::calloc (1, before + n + after)); if (! p) return nullptr;
+    blocks.emplace_back (p); used += n;
+    return p + before;
 }
 
 namespace
@@ -49,6 +58,9 @@ void midi3 (int, int, int a, int b, int c) { midiPush ((uint8_t) a, (uint8_t) b,
 void initRuntimeTables() { static std::once_flag f; std::call_once (f, axoloti_math_init); }
 
 static int printText (char* b, size_t n, const char* f, ...) { va_list a; va_start (a, f); const int r = std::vsnprintf (b, n, f, a); va_end (a); return r; }
+// Text functions that accept an unconnected or missing text, like the board, where address 0 can be read.
+static char* copyText (uint64_t room, char* d, const char* s) { if (! d || room == 0) return d; if (! s) s = ""; const auto n = std::min<size_t> (std::strlen (s), (size_t) room - 1); std::memmove (d, s, n); d[n] = 0; return d; }
+static char* addText (uint64_t room, char* d, const char* s) { if (! d || room == 0) return d; const auto used = std::min<size_t> (strnlen (d, (size_t) room), (size_t) room - 1); copyText (room - used, d + used, s == d ? std::string (s).c_str() : s); return d; }
 std::unordered_map<std::string, void*> runtimeSymbols (AudioIO& io)
 {
     using F1 = float (*) (float); using F2 = float (*) (float, float); using D1 = double (*) (double); using D2 = double (*) (double, double);
@@ -63,7 +75,7 @@ std::unordered_map<std::string, void*> runtimeSymbols (AudioIO& io)
     D(sin) D(cos) D(tan) D(tanh) D(exp) D(log) D(log2) D(sqrt) D(fabs) D(floor) D(ceil) D(round) D(atan)
     m["pow"] = (void*) static_cast<D2> (std::pow); m["fmod"] = (void*) static_cast<D2> (std::fmod);
     S(sine2t) S(windowt) S(pitcht) S(expt) S(logt) S(blept) S(arm_sin_q31) S(arm_cos_q31) S(init_filter_biquad_A) S(f_filter_biquad_A)
-    S(memset) S(memcpy) S(memmove) S(memcmp) S(strlen) S(strcmp) S(strcpy) S(strcat)
+    S(memset) S(memcpy) S(memmove) S(memcmp)
    #undef F
    #undef G
    #undef D
@@ -74,7 +86,12 @@ std::unordered_map<std::string, void*> runtimeSymbols (AudioIO& io)
     m["LogTextMessage"] = (void*) logText; m["MidiSend1"] = (void*) midi1; m["MidiSend2"] = (void*) midi2; m["MidiSend3"] = (void*) midi3;
     m["AudioInputLeft"] = io.inL; m["AudioInputRight"] = io.inR; m["AudioOutputLeft"] = io.outL; m["AudioOutputRight"] = io.outR;
     m["PatchMidiInHandler"] = (void*) midiInternal; m["plx_polyIndex"] = &io.polyIndex; m["adcvalues"] = io.adc; m["PlxMacro"] = io.macro; m["CvInput"] = io.cvIn; m["CvOutput"] = io.cvOut;
-    HostOS::addSymbols (m); m["PlxI2cBus"] = io.oled;
+    m["plx_strcpy"] = (void*) copyText; m["plx_strcat"] = (void*) addText; m["strcpy"] = (void*) +[] (char* d, const char* s) { return copyText (SIZE_MAX, d, s); }; m["strcat"] = (void*) +[] (char* d, const char* s) { return d ? (copyText (SIZE_MAX, d + std::strlen (d), s == d ? std::string (s).c_str() : s), d) : d; };
+    m["strlen"] = (void*) +[] (const char* s) { return (uint64_t) (s ? std::strlen (s) : 0); }; m["strcmp"] = (void*) +[] (const char* a, const char* b) { return std::strcmp (a ? a : "", b ? b : ""); };
+    m["plx_cycles"] = (void*) +[] { return (uint32_t) (uint64_t) (std::chrono::duration<double> (std::chrono::steady_clock::now().time_since_epoch()).count() * 168.0e6); };       // the board runs at 168 MHz
+    m["CalcCRC32"] = (void*) +[] (const uint8_t* d, uint32_t n) { uint32_t crc = 0xffffffffu; for (uint32_t i = 0; d && i < n; ++i) { crc ^= d[i]; for (int k = 0; k < 8; ++k) crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u))); } return ~crc; };
+    alignas (16) static char silence[65536] {}; m["plx_silence"] = silence; static const auto shortSine = [] { std::array<int16_t, 1025> t {}; for (size_t i = 0; i < t.size(); ++i) t[i] = (int16_t) (sine2t[i * 4] >> 16); return t; }(); m["sinet"] = (void*) shortSine.data();      // the smaller table of the first firmware
+    Braids::addSymbols (m); Mutable::addSymbols (m); HostOS::addSymbols (m); m["PlxI2cBus"] = io.oled;
     m["plx_i2c_send"] = (void*) +[] (VirtualOled* bus, int addr, const uint8_t* d, uint64_t n) { if ((addr & 0x7e) != 0x3c || ! d || n > 4096) return -1; if (auto& r = HostContext::current.retired; r && r->load()) return 0; bus[addr & 1].receive (d, (int) n); return 0; };    // no other device answers
     m["chsnprintf"] = (void*) printText;
     m["PlxPinIn"] = io.pinIn; m["PlxPinOut"] = io.pinOut; m["PlxPinMode"] = io.pinMode; m["plx_curve"] = (void*) applyCurveRaw;

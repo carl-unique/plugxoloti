@@ -4,6 +4,8 @@
 
 A modular patcher in the style of the Axoloti/Ksoloti editor, as a plugin and a standalone app for Windows, Linux and Mac. It opens Axoloti patches (`.axp`, `.axs`, `.axh`) and modules (`.axo`).
 
+<p align="center"><img src="assets/screenshot.png" alt="The standalone app playing the demo patch 303.axp: a step sequencer drives an acid synthesizer voice" width="900"></p>
+
 | | Windows | Linux | Mac |
 |---|---|---|---|
 | Instrument and effect | VST3, LV2, CLAP | VST3, LV2, CLAP | VST3, LV2, CLAP, AU |
@@ -51,8 +53,10 @@ Everything is in one folder; the **Library** button opens it. Windows: `%APPDATA
 - 55 patches and modules of the Axoloti contrib library need sample or MIDI files. Neither these files nor the patches are included.
 - Approved module code runs as native code without a sandbox: it can do whatever your DAW can do. The check marks suspicious places, but it cannot prove that code is harmless.
 - Stop cannot interrupt a module that hangs in an endless loop.
-- Modules in `library/unsupported.txt` do not compile here (mostly C++ classes such as the Mutable Instruments ports). They and the modules for SPI, PWM, DAC, serial and I2C (except OLED displays) are hidden in the browser.
-- The board's modulation table (a knob's list of modulation sources) does not exist here: patches that use it play without that modulation.
+- Modules and patches that do not load or that crash are left out; `library/EXCLUDED.txt` names each one with the reason. Most need board hardware, or a module or header that its author did not publish.
+- Modules for SPI, PWM, DAC, serial and I2C (except OLED displays), and those in `library/unsupported.txt`, are hidden in the browser. Patches that use them still load.
+- The board's modulation table (a knob's list of modulation sources) and the presets inside a patch do not exist here: patches that use them load and play without them.
+- A module can read or write memory that is not its own. A little beyond its own data does no harm, as on the board; far beyond can crash the DAW.
 - `cv/receive` delays the signal by about one audio buffer.
 - `link/audio receive`: no more than one buffer inside a DAW. Between two programs about the buffers of both plus a few ms, over the network a few ms more. If you hear gaps, set a larger `reserve`.
 - The network link is uncompressed (about 3 Mbit/s) and not encrypted. When a DAW exports faster than real time, links to other programs or computers do not work.
@@ -73,9 +77,12 @@ You need Git and a compiler. Python is needed only if CMake or Ninja is missing.
 `tools/packlib.cpp` packs `library/` into the binaries; `library/axoloti_sampler` is not packed.
 
 **Tests**
-- `plugtest <folder> [library|trust|link|oled|stop|main]`: plugin and UI, saves screenshots. The parts can run side by side; `link` is best run alone.
+- `plugtest <folder> [library|trust|language|link|oled|stop|main]`: plugin and UI, saves screenshots. The parts can run side by side; `link` is best run alone.
 - `plugtest --asio`: lists ASIO drivers (Windows).
-- `plxtest compile [?]<folder>...`: compiles every module (`?` for community modules; `PLX_FAILLIST=<file>` writes the list for `unsupported.txt`).
+- `plxtest compile [?]<folder>...`: compiles every module (`?` for community modules). A module that refers to another one is compiled together with a suitable one. `PLX_REPORT=<file>` writes the result of each module as a table, `PLX_FAILLIST=<file>` only the failures.
+- `plxtest run <that table> <first> <last> <folder>...`: runs the modules: alone, with ordinary signals, with extreme ones. A crash ends the program; the last line names the module.
+- `plxtest render <file with library folders> <folder for WAV files, or -> <patch>...`: plays patches and lists what did not load. `PLX_RUN_PATCH_CODE=1` also runs code that comes with the patches.
+- `plxtest source <module> <folder>...`: shows the C code a module becomes.
 - `plxtest sd <empty folder>`, `plxtest cv send|receive <seconds>`.
 
 **GitHub Actions**
@@ -92,9 +99,10 @@ None of the third-party modules and patches were changed. The commit is the exac
 | [axoloti/axoloti-contrib](https://github.com/axoloti/axoloti-contrib) (`798166f`) | `contrib/`, `patches/contrib` | stated in each module: mostly BSD, also LGPL, GPL, MIT and CC0 |
 | [ksoloti/ksoloti-objects](https://github.com/ksoloti/ksoloti-objects) (`0ee0fd1`) | `ksoloti/`, `patches/ksoloti` | GPL-3.0 |
 | [ksoloti/ksoloti-contrib](https://github.com/ksoloti/ksoloti-contrib) (`8658963`) | `community/`: `a_cap`, `altcircuits`, `kso`, `rec`; patches | GPL-3.0 |
-| [ndlopes-github/axoloti-playground](https://github.com/ndlopes-github/axoloti-playground) (`b141d95`) | `community/`: the synths and effects without a folder of their own, `dev`; patches | MIT |
-| [scjurgen/axoloti-guitar-amp](https://github.com/scjurgen/axoloti-guitar-amp) (`51dccaf`) | `community/`: guitar amp, delay, reverb and mixer modules; patches | MIT |
+| [ndlopes-github/axoloti-playground](https://github.com/ndlopes-github/axoloti-playground) (`b141d95`) | `community/dev`; patches | MIT |
+| [scjurgen/axoloti-guitar-amp](https://github.com/scjurgen/axoloti-guitar-amp) (`51dccaf`) | `community/`: delay, reverb, filter and mixer modules; one patch | MIT |
 | [SmashedTransistors/PrototypingOnTheAxoloti](https://github.com/SmashedTransistors/PrototypingOnTheAxoloti) (`b34dce3`) | `community/SmashedTransistors` | LGPL, stated in each module; `sineft.h` has its own terms |
+| [sebiik/community.axoloti.com.backup](https://github.com/sebiik/community.axoloti.com.backup), uploads of the Axoloti forum | `community/`: `smoothgate`, `smoothgate8`, `dynamic counter` | BSD, stated in each module |
 | [OVNI-CODE/Axoloti-Analogue-Monophonic-Synth-](https://github.com/OVNI-CODE/Axoloti-Analogue-Monophonic-Synth-) (`801bbae`) | patches | GPL-3.0 |
 | [antonelse/axoloti-patches](https://github.com/antonelse/axoloti-patches) (`9394d48`) | patches | GPL-3.0 |
 | [maceq687/axoloti](https://github.com/maceq687/axoloti) (`398200e`) | patches | GPL-3.0 |
@@ -115,7 +123,8 @@ Some modules contain code by other projects, for example Mutable Instruments (É
 | Source | Used for | Licence |
 |---|---|---|
 | [axoloti/axoloti](https://github.com/axoloti/axoloti), [ksoloti/ksoloti](https://github.com/ksoloti/ksoloti) (`27530cd`) | oscillators, filters and tables in `third_party/axoloti_dsp`; the patch and module format | GPL-3.0 |
-| [vnmakarov/mir](https://github.com/vnmakarov/mir) (`ed184d2`) | C compiler in `third_party/mir`; one change: compiled code cannot open files | MIT |
+| [vnmakarov/mir](https://github.com/vnmakarov/mir) (`ed184d2`) | C compiler in `third_party/mir`; two changes: compiled code cannot open files, and all data of a module lies in one block with free space around it | MIT |
+| Mutable Instruments Braids, Clouds, Elements, Rings, Streams, Warps by Émilie Gillet, from the firmware of [ksoloti/ksoloti](https://github.com/ksoloti/ksoloti) (`27530cd`) | `third_party/mutable_instruments`, compiled into the plugin because they are C++ templates; changes: delay lines keep their memory in the object, and the samples of Elements are built in | MIT |
 | [JUCE](https://github.com/juce-framework/JUCE) 9.0.7 (`2c30378`) | plugin formats, audio, UI. Contains the VST3, LV2 and ASIO SDKs | AGPL-3.0; the ASIO SDK is used under GPL-3.0 |
 | [clap-juce-extensions](https://github.com/free-audio/clap-juce-extensions) (`b37119e`) | CLAP version | MIT |
 
@@ -123,3 +132,8 @@ The logo was drawn for this project.
 
 ## Licence
 GPL-3.0, see `LICENSE`. The Axoloti and Ksoloti code and modules are GPL-3.0, so anything distributed from this project must be too. "Axoloti" and "Ksoloti" are the names of their projects; Plugxoloti is not connected with them.
+
+---
+<sub>Most of the recoding and transpiling work was done by Claude Opus 5.6.</sub>
+
+I used my last tokens (before departing with patriot LLMs), to create a remnant out of what Johannes Taelman and the community did. I bought multiple Axoloti's and i fooled around alot with them when i was studying, till i got distracted by work (and hobbyist music was not the sole driver anymore). I hope that future kids can fool around with what was created, in a virtual way. And for the ones who have Ksoloti or Axoloti hardware laying around, to re-use it there on the road. 

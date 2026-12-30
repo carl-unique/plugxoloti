@@ -11,7 +11,7 @@ enum class PortType { Bool, Int, Frac, Buffer, String };
 
 struct PortDef   { juce::String name; PortType type; };
 struct ParamDef  { juce::String name, type; double defaultValue = 0; int minValue = 0, maxValue = 0; bool isFrac() const { return type.startsWith ("frac32"); } bool isSigned() const { return type.startsWith ("frac32.s"); } };
-struct AttribDef { juce::String name, kind; juce::StringArray menu, cvalues; juce::String defaultValue; };
+struct AttribDef { juce::String name, kind; juce::StringArray menu, cvalues; juce::String defaultValue; bool code = false; /* what the user enters becomes program code, not a number or a text in quotes: runs only when approved */ };
 struct DisplayDef{ juce::String name, type; int length = 1; bool label = true; bool isArray() const { return type.contains ("128") || type.startsWith ("frac4"); } };
 
 struct ModuleDef
@@ -40,11 +40,12 @@ public:
     void addFolder (const juce::File& objectsRoot, bool verified);
     static std::function<bool (const juce::File&, const juce::MemoryBlock&)> original;     // set: a file in a verified folder counts only while its content is what we shipped
     static bool isOriginal (const juce::File&);
-    bool subPatchVerified (const juce::String& id) const { return verifiedSubs.count (id) > 0; }
+    bool subPatchVerified (const juce::String& id) const { return verifiedSubs.count (subPatches.count (id) ? id : movedTo (id)) > 0; }
     ModuleDef::Ptr find (const juce::String& id, const juce::String& uuid = {}, const juce::String& sha = {}) const;
     std::vector<ModuleDef::Ptr> variants (const juce::String& id) const;
     const std::multimap<juce::String, ModuleDef::Ptr>& all() const { return byId; }
-    juce::File subPatch (const juce::String& id) const { auto it = subPatches.find (id); return it == subPatches.end() ? juce::File() : it->second; }
+    juce::File subPatch (const juce::String& id) const { auto it = subPatches.find (id); if (it == subPatches.end()) it = subPatches.find (movedTo (id)); return it == subPatches.end() ? juce::File() : it->second; }
+    juce::String movedTo (const juce::String& id) const;    // for names that do not exist: the same name spelled in other case or in another folder, if there is only one
     const std::map<juce::String, juce::File>& allSubPatches() const { return subPatches; }
     // Modules that cannot do anything useful in software: not offered in the browser, but old patches using them still load.
     void hideUnusable (const juce::File& listOfFailingModules);
@@ -53,6 +54,7 @@ public:
 private:
     std::multimap<juce::String, ModuleDef::Ptr> byId;
     std::map<juce::String, ModuleDef::Ptr> byHash;
+    std::map<juce::String, std::set<juce::String>> byLastName;      // last part of the name in small letters -> names
     std::set<juce::String> hiddenIds, verifiedSubs;
     std::map<juce::String, juce::File> subPatches;   // .axs files usable as modules
 };

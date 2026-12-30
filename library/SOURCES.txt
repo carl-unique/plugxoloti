@@ -1,6 +1,7 @@
 Plugxoloti's bundled library: where it comes from
 =================================================
 The files were not changed. The commit is the exact version they were taken from.
+Files that do not load here or that crash were left out: EXCLUDED.txt names them.
 
 plugxoloti/, patches/plugxoloti
                                written for Plugxoloti (GPL-3.0)
@@ -19,11 +20,13 @@ Modules from here are not verified: Plugxoloti asks before it runs them.
     https://github.com/maceq687/axoloti                                         GPL-3.0  (commit 398200e)
     https://github.com/michaeldonovan/SynthGuitar                               MIT  (commit 9e1f37a)
     https://github.com/ndlopes-github/axoloti-playground                        MIT  (commit b141d95)
-        Modules: community/dev and the synths and effects without a folder of their own (aeolian to west)
+        Modules: community/dev. The synths and effects of this repository are left out, see EXCLUDED.txt
     https://github.com/sabeiro/viudi-axoloti                                    GPL-3.0  (commit ff0d729)
     https://github.com/sangibeaud/axoloti-patches                               CC0-1.0  (commit 1ae60db)
     https://github.com/scjurgen/axoloti-guitar-amp                              MIT  (commit 51dccaf)
-        Modules: the guitar amp, delay, reverb and mixer modules in community/
+        Modules: the delay, reverb, filter and mixer modules in community/
     https://github.com/SmashedTransistors/PrototypingOnTheAxoloti               LGPL  (commit b34dce3)
         Only the modules in community/SmashedTransistors. The licence is stated in each module; sineft.h has its own terms at the top.
         The repository has no licence file, so its patches (TR-II_*.axp) are not included.
+    https://github.com/sebiik/community.axoloti.com.backup                      BSD
+        Uploads of the Axoloti forum. Only community/smoothgate8.axo, smoothgate.axo, dynamic counter.axo: each states its author and licence.

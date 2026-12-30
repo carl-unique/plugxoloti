@@ -424,6 +424,7 @@ struct MIR_module {
   DLIST (MIR_item_t) items; /* module items */
   DLIST_LINK (MIR_module_t) module_link;
   uint32_t last_temp_item_num; /* Used only internally */
+  uint8_t *data_arena, *data_next; /* Plugxoloti change: all data of a module in one block, see MIR_load_module */
 };
 
 /* Definition of double list of MIR_item_t type elements */

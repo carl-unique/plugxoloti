@@ -46,7 +46,7 @@ struct Section { String name, code; };
 std::vector<Section> sections (const ModuleDef& d, const CodeReview::Attribs& at)
 {
     std::vector<Section> r;
-    for (auto& a : d.attribs) if (a.kind == "text") { auto it = at.find (a.name); const auto v = it != at.end() ? it->second : a.defaultValue; if (v.trim().isNotEmpty()) r.push_back ({ "Text entered in the field '" + a.name + "', inserted into the code", v }); }
+    for (auto& a : d.attribs) if (a.code) { auto it = at.find (a.name); const auto v = it != at.end() ? it->second : a.defaultValue; if (v.trim().isNotEmpty()) r.push_back ({ "Text entered in the field '" + a.name + "', inserted into the code", v }); }
     for (auto& a : d.attribs) if (a.kind == "combo" && ! std::all_of (a.cvalues.begin(), a.cvalues.end(), plainData)) { String s; for (int i = 0; i < a.cvalues.size(); ++i) s << "/* " << a.menu[i].replace ("*/", "* /").replaceCharacters ("\r\n", "  ") << " */  " << a.cvalues[i] << "\n"; r.push_back ({ "Code inserted by the menu '" + a.name + "'", s }); }
     const auto inc = CodeGen::includesOf (d, d.verified); if (! inc.text.empty()) r.push_back ({ "Included files: " + inc.names.joinIntoString (", "), String::fromUTF8 (inc.text.c_str()) });
     if (inc.missing.isNotEmpty()) r.push_back ({ "Included file that could not be read: " + inc.missing, {} });
@@ -90,7 +90,7 @@ bool CodeReview::needsApproval (const ModuleDef& d, const Attribs& at)
 {
     if (! isShipped (d)) return true;
     if (usesNetwork (d)) { if (! hasHost (d)) return true; const auto h = attribOf (d, at, "host").toLowerCase(); if (h.isNotEmpty() && h != "localhost" && h != "127.0.0.1") return true; }     // a patch must not send your sound away or open a port without asking
-    for (auto& a : d.attribs) if (a.kind == "text") if (auto it = at.find (a.name); it != at.end() && it->second != a.defaultValue && ! plainData (it->second)) return true;
+    for (auto& a : d.attribs) if (a.code) if (auto it = at.find (a.name); it != at.end() && it->second != a.defaultValue && ! plainData (it->second)) return true;
     return false;
 }
 String CodeReview::hashOf (const ModuleDef& d, const Attribs& at)
@@ -101,7 +101,7 @@ String CodeReview::hashOf (const ModuleDef& d, const Attribs& at)
     for (auto& a : d.attribs)
     {
         add ("attr", a.name); add ("t", a.kind); for (auto& m : a.menu) add ("menu", m); for (auto& c : a.cvalues) add ("c", c);
-        if (a.kind == "text" || (d.verified && usesNetwork (d))) { auto it = at.find (a.name); add ("text", it != at.end() ? it->second : a.defaultValue); }
+        if (a.code || (d.verified && usesNetwork (d))) { auto it = at.find (a.name); add ("text", it != at.end() ? it->second : a.defaultValue); }
     }
     for (auto& i : d.includes) add ("include", i); const auto inc = CodeGen::includesOf (d, d.verified); add ("included", String::fromUTF8 (inc.text.c_str()));
     add ("declaration", d.declaration); add ("init", d.init); add ("krate", d.krate); add ("srate", d.srate); add ("midi", d.midi); add ("dispose", d.dispose);

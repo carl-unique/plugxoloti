@@ -21,7 +21,7 @@ static int32_t toRaw (ParamCurve c, double value) { return c == ParamCurve::Inte
 int32_t applyCurve (ParamCurve c, double value) { return applyCurveRaw ((int) c, toRaw (c, value)); }
 void Instance::set (size_t i, ParamCurve c, double v)
 {
-    const auto r = toRaw (c, v); std::atomic_ref<int32_t> (raw[i]).store (r, std::memory_order_relaxed); std::atomic_ref<int32_t> (params[i]).store (applyCurveRaw ((int) c, r), std::memory_order_relaxed);
+    const auto r = toRaw (c, v); AtomicRef<int32_t> (raw[i]).store (r, std::memory_order_relaxed); AtomicRef<int32_t> (params[i]).store (applyCurveRaw ((int) c, r), std::memory_order_relaxed);
 }
 int32_t applyCurveRaw (int curve, int32_t raw)
 {
@@ -44,7 +44,7 @@ Instance::~Instance()
     if (dispose) { auto saved = HostContext::current; HostContext::current.sdram = &sdram; HostContext::current.retired = retired; dispose(); HostContext::current = saved; }
     bool ended = true; for (auto& t : threads) t->stop = true;
     for (auto& t : threads) ended &= t->finish (500);
-    if (! ended) { new auto (std::move (threads)); new auto (std::move (owned)); new auto (jit); new auto (keep); new auto (sdramMem); new auto (std::move (displays)); }     // a thread ignores us: leaking its code is the only safe option
+    if (! ended) { new auto (std::move (threads)); new auto (std::move (owned)); new auto (jit); new auto (keep); new auto (sdramMem); new auto (std::move (displayMemory)); }     // a thread ignores us: leaking its code is the only safe option
 }
 
 static void convert (PortType from, PortType to, const void* s, int32_t* d)
@@ -75,7 +75,7 @@ void Plan::process()
         for (auto& c : s.convs) convert (c.from, c.to, c.src, c.dst->v);
         if (s.inst) { s.inst->dsp (s.ports.data(), s.inst->params.data(), s.inst->displayPtrs.data()); continue; }
         const size_t ni = s.in.size();
-        for (size_t o = 0; o < s.out.size(); ++o) std::memset (s.ports[ni + o], 0, 64);
+        for (size_t o = 0; o < s.out.size(); ++o) if (s.out[o].type != PortType::String) std::memset (s.ports[ni + o], 0, 64);
         for (size_t v = 0; v < s.voices.size(); ++v)
         {
             for (size_t i = 0; i < ni; ++i) if (auto* d = s.in[i].perVoice[v]) copyPort (s.in[i].type, s.ports[i], d);
@@ -285,10 +285,11 @@ std::shared_ptr<Instance> Engine::instantiate (Ctx& c, const NodeDoc& n)
         inst->midi = reinterpret_cast<decltype (inst->midi)> (inst->jit->symbol ("plx_midi"));
         auto init  = reinterpret_cast<void (*) (void**)>     (inst->jit->symbol ("plx_init"));
         if (! inst->dsp || ! init) return fail ("module produced no code");
-        inst->outlets.reset (new Instance::Slot[def->outlets.size() + 1]);
-        for (auto& d : def->displays) inst->displays.emplace_back ((size_t) juce::jmax (4, d.length) + 4, 0);
-        for (auto& d : inst->displays) inst->displayPtrs.push_back (d.data());
-        inst->params.resize (def->params.size() + 1); inst->raw.resize (inst->params.size()); inst->dirty.resize (inst->params.size());
+        inst->outlets.reset (new Instance::Slot[def->outlets.size() + 8]);
+        static const char* noText = ""; for (size_t i = 0; i < def->outlets.size(); ++i) if (def->outlets[i].type == PortType::String) std::memcpy (inst->outlets[i].v, &noText, sizeof (void*));     // a module further up reads it before this one has run
+        size_t words = 256; for (auto& d : def->displays) { inst->displaySizes.push_back (juce::jmax (4, d.length)); words += (size_t) inst->displaySizes.back(); }
+        inst->displayMemory.resize (words + 256); words = 256; for (auto n : inst->displaySizes) { inst->displayPtrs.push_back (inst->displayMemory.data() + words); words += (size_t) n; }
+        inst->params.resize (def->params.size() + 16); inst->raw.resize (inst->params.size()); inst->dirty.resize (inst->params.size());
         if (auto bind = reinterpret_cast<void (*) (int32_t*, int32_t*, int32_t*)> (inst->jit->symbol ("plx_bind"))) bind (inst->params.data(), inst->raw.data(), inst->dirty.data());
         for (size_t i = 0; i < def->params.size(); ++i) inst->set (i, curveOf (def->params[i]), n.params.count (def->params[i].name) ? n.params.at (def->params[i].name) : def->params[i].defaultValue);
         auto saved = HostContext::current; HostContext::current = {}; HostContext::current.sdram = &inst->sdram; HostContext::current.threads = &inst->threads; HostContext::current.retired = inst->retired; HostContext::current.cycles = cycles; HostContext::current.live = inst->live; HostContext::current.owned = &inst->owned; HostContext::current.pins = &inst->pins;
@@ -301,7 +302,7 @@ std::shared_ptr<Instance> Engine::instantiate (Ctx& c, const NodeDoc& n)
             auto m = def->midi; for (auto& a : def->attribs) if (a.kind == "combo" && m.contains ("attr_" + a.name)) { const int i = a.menu.indexOf (n.attribs.count (a.name) ? n.attribs.at (a.name) : a.defaultValue); m << a.cvalues[juce::jmax (0, i)]; }
             if (! m.contains ("MIDI_DEVICE_USB_DEVICE") && ! m.contains ("MIDI_DEVICE_OMNI")) inst->midiDevice = m.contains ("MIDI_DEVICE_USB_HOST") ? 3 : m.contains ("MIDI_DEVICE_DIN") ? 1 : 0;
         }
-        for (auto& [pin, mode] : inst->pins) std::atomic_ref<uint8_t> (io.pinMode[pin]).store ((uint8_t) mode, std::memory_order_relaxed);
+        for (auto& [pin, mode] : inst->pins) AtomicRef<uint8_t> (io.pinMode[pin]).store ((uint8_t) mode, std::memory_order_relaxed);
         inst->dispose = reinterpret_cast<void (*)()> (inst->jit->symbol ("plx_dispose"));
     }
     // knob values, with overrides coming from "show on parent" controls
@@ -347,7 +348,8 @@ std::unique_ptr<Plan> Engine::buildPlan (Ctx& c)
                 for (size_t i = 0; i < b.in.size();  ++i) s.in[i].perVoice.push_back  (addr (b.in[i].name,  "_inlet"));
                 for (size_t i = 0; i < b.out.size(); ++i) s.out[i].perVoice.push_back (addr (b.out[i].name, "_outlet"));
             }
-            plan->storage.emplace_back (new Instance::Slot[b.out.size() + 1]);
+            plan->storage.emplace_back (new Instance::Slot[b.out.size() + 8]);
+            for (size_t i = 0; i < b.out.size(); ++i) if (b.out[i].type == PortType::String) std::memcpy (plan->storage.back()[i].v, emptyString, sizeof (void*));
             for (size_t i = 0; i < b.out.size(); ++i) b.outPtr.push_back (plan->storage.back()[i].v);
         }
         else if (auto inst = instantiate (c, *n))
@@ -418,8 +420,8 @@ std::vector<Engine::Change> Engine::takeChanges()
     const juce::ScopedLock sl (liveLock); std::vector<Change> r; String done;
     for (auto& [key, inst] : cache)
     {
-        const auto n = inst->def->params.size(); if (inst->dirty.empty() || std::atomic_ref<int32_t> (inst->dirty[n]).exchange (0) == 0) continue;
-        for (size_t i = 0; i < n; ++i) if (std::atomic_ref<int32_t> (inst->dirty[i]).exchange (0)) { auto& p = inst->def->params[i]; const auto v = std::atomic_ref<int32_t> (inst->raw[i]).load(); r.push_back ({ key.upToLastOccurrenceOf ("#", false, false), p.name, curveOf (p) == ParamCurve::Integer ? (double) v : v / 2097152.0 }); }
+        const auto n = inst->def->params.size(); if (inst->dirty.empty() || AtomicRef<int32_t> (inst->dirty[n]).exchange (0) == 0) continue;
+        for (size_t i = 0; i < n; ++i) if (AtomicRef<int32_t> (inst->dirty[i]).exchange (0)) { auto& p = inst->def->params[i]; const auto v = AtomicRef<int32_t> (inst->raw[i]).load(); r.push_back ({ key.upToLastOccurrenceOf ("#", false, false), p.name, curveOf (p) == ParamCurve::Integer ? (double) v : v / 2097152.0 }); }
     }
     return r;
 }
@@ -438,8 +440,8 @@ std::vector<std::shared_ptr<Instance>> Engine::instancesAt (const String& path) 
 bool Engine::readDisplay (const String& path, int d, int32_t* dest, int words) const
 {
     const juce::ScopedLock sl (liveLock);
-    auto it = cache.find (path + "#0"); if (it == cache.end() || d >= (int) it->second->displays.size()) return false;
-    auto& v = it->second->displays[(size_t) d]; std::memcpy (dest, v.data(), sizeof (int32_t) * (size_t) juce::jmin (words, (int) v.size())); return true;
+    auto it = cache.find (path + "#0"); if (it == cache.end() || d >= (int) it->second->displayPtrs.size()) return false;
+    std::memcpy (dest, it->second->displayPtrs[(size_t) d], sizeof (int32_t) * (size_t) juce::jmin (words, it->second->displaySizes[(size_t) d])); return true;
 }
 
 struct Engine::ContextScope

@@ -1,6 +1,7 @@
 // Host services visible to JIT-compiled modules.
 #pragma once
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <atomic>
 #include <string>
@@ -15,7 +16,8 @@ struct MidiOutEvent { uint8_t bytes[3]; int size; };
 struct SdramPool
 {
     static constexpr size_t limit = 64u << 20;   // 8x the hardware's 8 MB
-    std::vector<std::unique_ptr<char[]>> blocks; size_t used = 0;
+    struct Free { void operator() (char* p) const { std::free (p); } };
+    std::vector<std::unique_ptr<char, Free>> blocks; size_t used = 0;
     void* alloc (size_t);
 };
 
