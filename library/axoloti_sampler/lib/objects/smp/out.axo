@@ -1,0 +1,116 @@
+<objdefs appVersion="1.1.0">
+   <obj.normal id="out" uuid="60e84a10-c9be-4156-b0f6-e0a0bce81538">
+      <sDescription>Main output with switchable cue mode. Replaces audio/out stereo (do not use both, and not with smp/out main, out cue or cue split).
+
+cuemode LOW  = STEREO: left/right -> Line Out + headphones in stereo. cue is muted (or added to both sides if "cuetomain" is on).
+cuemode HIGH = CUE:    (left+right)/2 -> Line Out (mono) + headphones; cue -> headphones LEFT ear only.
+mono HIGH (stereo routing only): (left+right)/2 on both sides, crossfaded over ~5 ms (no click).
+
+The codec can only output 2 channels, so stereo main and a headphone-only cue are not possible at the same time (see protocol.md 3.0/3.5).
+Switching: the output fades out (~5 ms), a background thread rewrites the codec mixers (ADAU1961_WriteRegister sleeps ~3 ms per register, so it must not run in the audio thread), then it fades back in. The firmware routing is restored when the patch stops.</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets>
+         <frac32buffer name="left" description="main left"/>
+         <frac32buffer name="right" description="main right"/>
+         <frac32buffer name="cue" description="headphones-only signal (metronome)"/>
+         <bool32 name="cuemode" description="high = cue mode, low = stereo"/>
+         <bool32 name="mono" description="high = sum main to mono on both sides (stereo routing)"/>
+      </inlets>
+      <outlets/>
+      <displays>
+         <bool32 name="cueactive" description="lights while the codec is in cue routing"/>
+      </displays>
+      <params>
+         <bool32.tgl name="cuetomain" description="in STEREO mode, add the cue signal to both sides (metronome on the speakers)"/>
+      </params>
+      <attribs/>
+      <includes/>
+      <code.declaration><![CDATA[
+volatile int32_t want;   /* routing requested by the audio thread: 0 = stereo, 1 = cue */
+volatile int32_t have;   /* routing currently set in the codec (written by the worker thread) */
+volatile int32_t state;  /* 0 = running, 1 = fading out, 2 = waiting for worker, 3 = fading in */
+int32_t gain;            /* 0..16 (fade steps of one k-rate cycle each) */
+int32_t mix;             /* 0 = stereo .. 16 = mono, one step per k-rate cycle */
+
+/* ADAU1961 playback mixers, see protocol.md 3.4/3.5 */
+void set_routing(int32_t cue) {
+   if (cue) {
+      ADAU1961_WriteRegister(0x401C, 0x61); /* mixer 3 = DAC L + DAC R -> headphones L */
+      ADAU1961_WriteRegister(0x401E, 0x21); /* mixer 4 = DAC L         -> headphones R */
+      ADAU1961_WriteRegister(0x4020, 0x11); /* line out L = mixer 4 */
+      ADAU1961_WriteRegister(0x4021, 0x11); /* line out R = mixer 4 */
+   } else {                                 /* firmware defaults */
+      ADAU1961_WriteRegister(0x401C, 0x21);
+      ADAU1961_WriteRegister(0x401E, 0x41);
+      ADAU1961_WriteRegister(0x4020, 0x05);
+      ADAU1961_WriteRegister(0x4021, 0x11);
+   }
+}
+
+msg_t worker(void) {
+   while (!chThdShouldTerminate()) {
+      if (state == 2 && want != have) {
+         set_routing(want);
+         have = want;
+      }
+      chThdSleepMilliseconds(2);
+   }
+   chThdExit((msg_t)0);
+   return 0;
+}
+static msg_t worker_entry(void *arg) { return ((attr_parent *)arg)->worker(); }
+WORKING_AREA(wa_worker, 512);
+Thread *thd;
+]]></code.declaration>
+      <code.init><![CDATA[
+want = 0;
+have = 0;        /* firmware boots with stereo routing */
+state = 0;
+gain = 16;
+mix = 0;
+thd = chThdCreateStatic(wa_worker, sizeof(wa_worker), NORMALPRIO, (tfunc_t)worker_entry, (void *)this);
+]]></code.init>
+      <code.dispose><![CDATA[
+chThdTerminate(thd);
+chThdWait(thd);
+if (have) set_routing(0);
+]]></code.dispose>
+      <code.krate><![CDATA[
+int32_t m = inlet_cuemode > 0 ? 1 : 0;
+
+/* switching state machine: fade out -> worker rewrites codec -> fade in */
+if (state == 0 && m != have) { want = m; state = 1; }
+if (state == 1) { if (--gain <= 0) { gain = 0; state = 2; } }
+if (state == 2 && have == want) { state = 3; }
+if (state == 3) { if (++gain >= 16) { gain = 16; state = 0; } }
+
+int32_t g = gain;   /* 0..16 */
+if (have) {
+   /* cue routing: DAC L = mono main, DAC R = cue */
+   for (int j = 0; j < BUFSIZE; j++) {
+      int32_t mono = (inlet_left[j] >> 1) + (inlet_right[j] >> 1);
+      AudioOutputLeft[j]  += __SSAT((mono >> 4) * g, 28);
+      AudioOutputRight[j] += __SSAT((inlet_cue[j] >> 4) * g, 28);
+   }
+} else {
+   /* stereo routing */
+   bool c = param_cuetomain > 0;
+   if (inlet_mono > 0) { if (mix < 16) mix++; } else if (mix > 0) mix--;
+   int32_t mx = mix;
+   for (int j = 0; j < BUFSIZE; j++) {
+      int32_t l = inlet_left[j], r = inlet_right[j];
+      if (mx) {                               /* blend towards (l+r)/2 */
+         int32_t m = (l >> 1) + (r >> 1);
+         l += ((m - l) >> 4) * mx;
+         r += ((m - r) >> 4) * mx;
+      }
+      if (c) { l += inlet_cue[j]; r += inlet_cue[j]; }
+      AudioOutputLeft[j]  += __SSAT((l >> 4) * g, 28);
+      AudioOutputRight[j] += __SSAT((r >> 4) * g, 28);
+   }
+}
+disp_cueactive = have;
+]]></code.krate>
+   </obj.normal>
+</objdefs>

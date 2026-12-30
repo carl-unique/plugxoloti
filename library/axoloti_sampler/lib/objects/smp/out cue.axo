@@ -1,0 +1,42 @@
+<objdefs appVersion="1.1.0">
+   <obj.normal id="out cue" uuid="4550f64b-45f0-4a52-b29f-a8a90c89ace6">
+      <sDescription>CUE output: heard ONLY on the headphones (left ear), never on Line Out. For metronome / pre-listen.
+Use together with smp/out main. Do not combine with audio/out stereo or smp/cue split.
+Sets the codec routing itself and restores the firmware routing when the patch stops.</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets>
+         <frac32buffer name="cue" description="signal for the headphones only"/>
+      </inlets>
+      <outlets/>
+      <displays>
+         <frac32.vbar name="vu" description="cue level"/>
+      </displays>
+      <params/>
+      <attribs/>
+      <includes/>
+      <code.declaration><![CDATA[
+/* same routing as smp/out main - writing it twice is harmless */
+static void route_main_cue(void) {
+   ADAU1961_WriteRegister(0x401C, 0x61);
+   ADAU1961_WriteRegister(0x401E, 0x21);
+   ADAU1961_WriteRegister(0x4020, 0x11);
+   ADAU1961_WriteRegister(0x4021, 0x11);
+}
+static void route_default(void) {
+   ADAU1961_WriteRegister(0x401C, 0x21);
+   ADAU1961_WriteRegister(0x401E, 0x41);
+   ADAU1961_WriteRegister(0x4020, 0x05);
+   ADAU1961_WriteRegister(0x4021, 0x11);
+}
+]]></code.declaration>
+      <code.init><![CDATA[route_main_cue();]]></code.init>
+      <code.dispose><![CDATA[route_default();]]></code.dispose>
+      <code.krate><![CDATA[
+for (int j = 0; j < BUFSIZE; j++) {
+   AudioOutputRight[j] += __SSAT(inlet_cue[j], 28);
+}
+disp_vu = inlet_cue[0];
+]]></code.krate>
+   </obj.normal>
+</objdefs>

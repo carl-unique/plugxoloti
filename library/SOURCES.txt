@@ -1,0 +1,29 @@
+Plugxoloti's bundled library: where it comes from
+=================================================
+The files were not changed. The commit is the exact version they were taken from.
+
+plugxoloti/, patches/plugxoloti
+                               written for Plugxoloti (GPL-3.0)
+factory/, patches/demos, patches/tutorials
+                               https://github.com/axoloti/axoloti-factory (GPL-3.0, see LICENSE)  (commit 78cb74b)
+contrib/, patches/contrib      https://github.com/axoloti/axoloti-contrib, the community library that ships with the Axoloti patcher.  (commit 798166f)
+                               Every module names its author and licence (mostly BSD, LGPL, GPL).
+ksoloti/, patches/ksoloti      https://github.com/ksoloti/ksoloti-objects (GPL-3.0)  (commit 0ee0fd1)
+
+Community repositories: modules in community/, patches in patches/community/<name>, each with its LICENSE.
+Modules from here are not verified: Plugxoloti asks before it runs them.
+    https://github.com/OVNI-CODE/Axoloti-Analogue-Monophonic-Synth-             GPL-3.0  (commit 801bbae)
+    https://github.com/antonelse/axoloti-patches                                GPL-3.0  (commit 9394d48)
+    https://github.com/ksoloti/ksoloti-contrib                                  GPL-3.0  (commit 8658963)
+        Modules: community/a_cap, altcircuits, kso, rec
+    https://github.com/maceq687/axoloti                                         GPL-3.0  (commit 398200e)
+    https://github.com/michaeldonovan/SynthGuitar                               MIT  (commit 9e1f37a)
+    https://github.com/ndlopes-github/axoloti-playground                        MIT  (commit b141d95)
+        Modules: community/dev and the synths and effects without a folder of their own (aeolian to west)
+    https://github.com/sabeiro/viudi-axoloti                                    GPL-3.0  (commit ff0d729)
+    https://github.com/sangibeaud/axoloti-patches                               CC0-1.0  (commit 1ae60db)
+    https://github.com/scjurgen/axoloti-guitar-amp                              MIT  (commit 51dccaf)
+        Modules: the guitar amp, delay, reverb and mixer modules in community/
+    https://github.com/SmashedTransistors/PrototypingOnTheAxoloti               LGPL  (commit b34dce3)
+        Only the modules in community/SmashedTransistors. The licence is stated in each module; sineft.h has its own terms at the top.
+        The repository has no licence file, so its patches (TR-II_*.axp) are not included.

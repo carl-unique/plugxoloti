@@ -1,0 +1,45 @@
+<objdefs appVersion="1.1.0">
+   <obj.normal id="out main" uuid="2026b38a-07c6-4e13-b35c-a037f7241f15">
+      <sDescription>MAIN output: goes to Line Out (left + right, mono) and to both headphone ears.
+Stereo sources can be connected to left/right - they are folded to mono ((L+R)/2). A mono source: use only "left".
+Use together with smp/out cue (headphones only). Do not combine with audio/out stereo or smp/cue split.
+Sets the codec routing itself (same as smp/cue split) and restores the firmware routing when the patch stops.</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets>
+         <frac32buffer name="left" description="main signal (or left half of a stereo source)"/>
+         <frac32buffer name="right" description="right half of a stereo source (optional)"/>
+      </inlets>
+      <outlets/>
+      <displays>
+         <frac32.vbar name="vu" description="output level"/>
+      </displays>
+      <params/>
+      <attribs/>
+      <includes/>
+      <code.declaration><![CDATA[
+/* ADAU1961 playback mixers, see protocol.md section 3.4/3.5 */
+static void route_main_cue(void) {
+   ADAU1961_WriteRegister(0x401C, 0x61); /* mixer 3 = DAC L (main) + DAC R (cue) -> headphones L */
+   ADAU1961_WriteRegister(0x401E, 0x21); /* mixer 4 = DAC L (main)              -> headphones R */
+   ADAU1961_WriteRegister(0x4020, 0x11); /* line out L = mixer 4, +6 dB */
+   ADAU1961_WriteRegister(0x4021, 0x11); /* line out R = mixer 4, +6 dB */
+}
+static void route_default(void) {
+   ADAU1961_WriteRegister(0x401C, 0x21);
+   ADAU1961_WriteRegister(0x401E, 0x41);
+   ADAU1961_WriteRegister(0x4020, 0x05);
+   ADAU1961_WriteRegister(0x4021, 0x11);
+}
+]]></code.declaration>
+      <code.init><![CDATA[route_main_cue();]]></code.init>
+      <code.dispose><![CDATA[route_default();]]></code.dispose>
+      <code.krate><![CDATA[
+for (int j = 0; j < BUFSIZE; j++) {
+   int32_t m = (inlet_left[j] >> 1) + (inlet_right[j] >> 1);
+   AudioOutputLeft[j] += __SSAT(m, 28);
+}
+disp_vu = (inlet_left[0] >> 1) + (inlet_right[0] >> 1);
+]]></code.krate>
+   </obj.normal>
+</objdefs>

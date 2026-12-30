@@ -1,0 +1,129 @@
+<objdefs appVersion="1.1.0">
+   <obj.normal id="seq" uuid="bdeb0c97-c5e7-407f-ac1c-8b4f1e4fadd3">
+      <sDescription>Tempo + metronome for the groove programs (no MIDI of its own - controlled by smp/ctrl through its API).
+(The step sequencer that lived here was replaced by smp/groove; this object kept its name.)
+- Tempo 60..187 BPM, one for the whole performance: stored (saved with the performance, perf.txt) and live (what plays). With
+  live_mode on (the groove player) changes go to the live value only; reset_live() copies the stored one back.
+- knob(13, value) = tempo with PICKUP (soft takeover), tap() = tap tempo (average of the last 4 taps).
+- click(accent) = one metronome click (called by smp/groove on every beat); metro = metronome on/off for
+  listening / the player. cfg_clickvol (SETTINGS) = volume 0..64.
+- rec_click (set by smp/ctrl): free-running sample metronome at click_bpm (PLAY / SAMPLER), its own tempo.
+API: toggle_metro, tap, knob(cc, val), knobs_reset, reset_live, set_stored(bpm), click(accent).</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets/>
+      <outlets>
+         <frac32buffer.bipolar name="click" description="metronome click (to smp/out cue)"/>
+         <bool32.pulse name="beat" description="pulse on every click"/>
+      </outlets>
+      <displays>
+         <int32.label name="bpmnow" description="tempo"/>
+         <int32.label name="state" description="bit0 metronome on, bit1 live tempo differs from the stored one"/>
+      </displays>
+      <params>
+         <frac32.u.map name="clickvol" description="(unused - the metronome volume is a SETTING)"/>
+      </params>
+      <attribs>
+         <objref name="sampler"/>
+      </attribs>
+      <includes/>
+      <code.declaration><![CDATA[
+/* ---- state (read by smp/ctrl, smp/groove, smp/storage and the display) ---- */
+volatile int32_t bpm;                /* live tempo (what plays) */
+volatile int32_t bpm_s;              /* stored tempo */
+volatile bool metro;                 /* metronome while listening / in the player */
+volatile bool live_mode;             /* groove player: tempo changes are not saved */
+volatile int32_t cfg_clickvol;       /* metronome volume 0..64 (SETTINGS) */
+volatile bool rec_click;             /* sample metronome (PLAY / SAMPLER): free-running click at click_bpm */
+volatile int32_t click_bpm;          /* its own tempo (set by smp/ctrl) */
+volatile uint32_t tempo_changes;     /* bumped when the stored tempo changes (smp/storage saves it) */
+/* tempo overlay for the display */
+volatile int32_t pop_kind, pop_knob; /* pop_kind 1 = tempo */
+volatile bool pop_caught;
+volatile uint32_t pop_at;
+volatile uint32_t kcount;
+float cpos; int32_t cbeat;
+uint32_t cphase, cinc; float cenv;
+bool beat_flag;
+uint32_t tap_t[4]; int32_t tap_n;
+
+/* ---- knob pickup (soft takeover) for absolute pots ----
+   prev = the previous physical position of THIS knob (-1 = unknown), kept per knob by smp/ctrl: a knob that
+   was moved for another function or in another program can then never 'cross' the value by accident */
+struct Pickup {
+   bool caught;
+   void reset(void) { caught = false; }
+   bool feed(int32_t knob, int32_t target, int32_t prev) {
+      if (!caught) {
+         int32_t d = knob - target;
+         bool crossed = prev >= 0 && ((prev - target) * d <= 0);
+         if (d >= -2 && d <= 2) crossed = true;
+         if (crossed) caught = true;
+      }
+      return caught;
+   }
+};
+volatile int32_t kprev;              /* previous position of the knob being handled (set by smp/ctrl before knob()) */
+Pickup pk_bpm;
+#define SEQ_COLD(n) __attribute__((section(".sram3.text.seq_" #n), noinline, noclone))
+
+bool blink_on(void) { return (kcount / 750) & 1; }                 /* display: 4 Hz blink */
+void click(bool accent) {
+   cenv = accent ? 1.0f : 0.6f;
+   cinc = (uint32_t)((accent ? 1500.0f : 1000.0f) / 48000.0f * 4294967296.0f);
+   cphase = 0;
+   beat_flag = true;
+}
+
+/* ---- API ---- */
+void toggle_metro(void) { metro = !metro; }
+void knobs_reset(void) { pk_bpm.reset(); }
+void reset_live(void) { bpm = bpm_s; pk_bpm.reset(); }
+void set_stored(int b) { bpm = bpm_s = (b < 60 ? 60 : b > 187 ? 187 : b); }
+void set_bpm(int b) { bpm = b; if (!live_mode && b != bpm_s) { bpm_s = b; tempo_changes++; } }
+SEQ_COLD(knob) void knob(int cc, int v) {
+   if (cc != 13) return;                                             /* K1: tempo */
+   if (pk_bpm.feed(v, bpm - 60, kprev)) set_bpm(60 + v);
+   pop_kind = 1; pop_knob = v; pop_caught = pk_bpm.caught; pop_at = kcount;
+}
+/* tap tempo: average of the last up to 4 intervals; a pause > 2 s starts over */
+SEQ_COLD(tap) void tap(void) {
+   if (tap_n > 0 && kcount - tap_t[(tap_n - 1) & 3] > 2 * 3000) tap_n = 0;
+   tap_t[tap_n & 3] = kcount; tap_n++;
+   int n = tap_n < 4 ? tap_n : 4;                                   /* last up to 4 taps = 3 intervals */
+   if (n < 2) return;
+   uint32_t d = (kcount - tap_t[(tap_n - n) & 3]) / (uint32_t)(n - 1);
+   if (d > 3000 / 4 && d < 2 * 3000) {
+      int32_t b = (int32_t)((60 * 3000 + d / 2) / d);
+      if (b >= 60 && b <= 187) { set_bpm(b); pk_bpm.reset(); }
+   }
+}
+]]></code.declaration>
+      <code.init><![CDATA[
+rec_click = false; click_bpm = 100; cpos = 0; cbeat = 0;
+bpm = bpm_s = 120; live_mode = false; cfg_clickvol = 24; metro = false;
+tempo_changes = 0; pop_kind = 0; pop_knob = 0; pop_caught = false; pop_at = 0;
+cphase = cinc = 0; cenv = 0; beat_flag = false;
+kcount = 0; tap_n = 0; for (int i = 0; i < 4; i++) tap_t[i] = 0;
+kprev = -1;
+knobs_reset();
+]]></code.init>
+      <code.krate><![CDATA[
+kcount++;
+if (rec_click) {                                     /* sample metronome (PLAY / SAMPLER) */
+   cpos += BUFSIZE;
+   float qlen = 48000.0f * 60.0f / (float)(click_bpm < 60 ? 60 : click_bpm);   /* one quarter */
+   if (cpos >= qlen) { cpos -= qlen; click(cbeat == 0); cbeat = (cbeat + 1) & 3; }
+}
+outlet_beat = beat_flag; beat_flag = false;
+float cv = cfg_clickvol * (1.0f / 64.0f) * attr_sampler.master_gain;   /* SETTINGS: metronome volume x master volume */
+for (int j = 0; j < BUFSIZE; j++) {
+   cphase += cinc;
+   outlet_click[j] = (int32_t)((float)(sin_q31(cphase) >> 4) * cenv * cv);
+   cenv *= 0.9985f;
+}
+disp_bpmnow = bpm;
+disp_state = (metro ? 1 : 0) | (bpm != bpm_s ? 2 : 0);
+]]></code.krate>
+   </obj.normal>
+</objdefs>

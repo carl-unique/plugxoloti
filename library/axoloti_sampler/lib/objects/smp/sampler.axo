@@ -1,0 +1,583 @@
+<objdefs appVersion="1.1.0">
+   <obj.normal id="sampler" uuid="cb2b397c-3a10-4999-a764-d9525225095a">
+      <sDescription>16-slot sampler engine (no MIDI of its own - controlled by smp/ctrl through its API).
+Memory: shared pool in SDRAM, 240 blocks x 16384 int16 (7.5 MB). A slot takes blocks only as it records/loads;
+no per-slot limit, a single slot may use the whole pool.
+All audio is 16 bit PCM, mono or stereo: ~82 s mono / ~41 s stereo in total.
+48 voices: every hit gets its own voice (overlapping). Load guard: each voice has a DSP cost (mono 1 %, stereo
+1.5 %, pitched +50 %); a new hit that would exceed 65 % in total, or finds all 48 busy, steals the oldest.
+Every voice gets a 1.3 ms fade in/out at its start/end (cut points too, no clicks).
+Recording: Line In, mono (L+R)/2 or stereo L/R (rec_stereo, toggled by smp/ctrl), starts at rec_start.
+- HOLD (rec_stop >= 250 ms after rec_start): raw take from press to release (or until the pool is full).
+- TAP (rec_stop within 250 ms): auto trim. Leading silence is cut (5 ms pre-roll kept); if nothing has come
+  in yet it waits for sound. Ends after 0.5 s below the level, on the next rec_start of the same slot (second
+  tap) or when the pool is full; the tail is cut 30 ms after the last loud sample. Level = thresh (0 = about -42 dBFS),
+  'still sounding' = 16 dB below it (so hall/reverb tails are kept).
+- Pool full: the recording stops there and pool_full is set.
+API (k-rate): trigger(slot, vel), trigger_p(slot, vel, semitones -12..12, linear interpolation), rec_start(slot), rec_stop(slot), clear(slot), playing(slot), toggle_stereo(),
+set_mix(slot, vol 0..127, pan 0..127). Volume: 0..102 = 0..100 % (squared), 102..127 = up to 200 %. Pan 64 = center;
+mono slots pan as balance, stereo slots move both channels together (full right = both on the right).
+Cut (non-destructive trim): set_cut / set_cut_live (stored / live), frames; voices start/end at the live cut.
+Envelope per slot (set_env, knob domain 0..127, edited in SAMPLER; saved with the cut per take in take_N.conf): attack 0 = none .. 2 s,
+hold 0 .. 4 s at full level, decay = fade-out to silence over 10 ms .. 4 s, 127 = off (plays to its end). It is a
+one-shot envelope (no release), in real time (independent of pitch), the same for hand and groove hits.
+API (threads): ensure(slot, block), span(slot, index, n), loaded(slot, frames, ch),
+rd_begin(k, slot)/rd_get(k, dst, frames) (sequential PCM reader; k 0 = storage, 1 = display).
+State: len[] (frames), ch[] (1/2), rec_slot, rec_pos, rec_waiting, rec_tap, rec_stereo, pool_full,
+free_blocks, level, last_rec, rec_count.</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets>
+         <frac32buffer name="inl" description="input left (Line In)"/>
+         <frac32buffer name="inr" description="input right (Line In)"/>
+      </inlets>
+      <outlets>
+         <frac32buffer name="left" description="samples + Line In monitor (cfg_monitor), left"/>
+         <frac32buffer name="right" description="samples + Line In monitor (cfg_monitor), right"/>
+      </outlets>
+      <displays>
+         <int32.label name="recslot" description="slot being recorded (0 = none, 1..16)"/>
+         <int32.label name="voices" description="voices playing"/>
+         <int32.label name="outpeak" description="output peak, left + right, 0..32767 (falls back slowly: readable from the PC)"/>
+      </displays>
+      <params>
+         <frac32.u.map name="gain" description="playback volume (64 = 1.0)"/>
+         <frac32.u.map name="thresh" description="auto-trim level for tap recordings, 0 = default (about -42 dBFS)"/>
+      </params>
+      <attribs/>
+      <includes/>
+      <code.declaration><![CDATA[
+#define NSLOT 16
+#define BLKBITS 14
+#define BLK (1 << BLKBITS)        /* int16 per pool block (32 kB) */
+#define NBLK 240                  /* 240 x 32 kB = 7.5 MB of the 8 MB SDRAM */
+#define NBLKW ((NBLK + 31) / 32)
+#define MAXBLK NBLK               /* one slot may take the whole pool */
+#define NOBLK 0xFF
+#define DECLICK 64
+#define NVOICE 48
+/* DSP cost per voice in 0.1 % of the DSP (measured: mono 0.95 %; stereo estimated) */
+#define COST_PCM_MONO 10
+#define COST_PCM_ST   15
+#define VOICE_BUDGET  650         /* 65 % for all voices together; the rest of the patch needs ~10 % */
+#define REC_TAPLEN 12000          /* released within 250 ms = tap (auto trim) */
+#define REC_PREROLL 240           /* 5 ms kept before the first loud sample */
+#define REC_TAIL 1440             /* 30 ms kept after the last loud sample */
+#define REC_SILENCE 24000         /* 0.5 s below the level ends a tap recording */
+#define REC_TRIM_LEVEL (1 << 20)  /* about -42 dBFS (q27), used when thresh = 0 */
+#define REC_SHIFT_CHUNK 512       /* frames moved per k-rate cycle while trimming the start */
+enum { RM_PRESS, RM_TAPWAIT, RM_TAP };
+
+/* ---- pool ---- */
+int16_t *pool;
+uint8_t blk[NSLOT][MAXBLK];         /* pool block of each 16384-int16 piece of a slot, NOBLK = none */
+uint32_t used[NBLKW];
+volatile int32_t free_blocks;
+
+/* ---- state (read by smp/ctrl, smp/seq, smp/storage and the display thread) ---- */
+volatile int32_t len[NSLOT];        /* length in frames, 0 = empty */
+volatile uint8_t ch[NSLOT];         /* 1 = mono, 2 = stereo (valid while len > 0) */
+volatile uint32_t gen[NSLOT];       /* bumped whenever a slot's content is replaced */
+volatile int32_t rec_slot;          /* slot being recorded, -1 = none */
+volatile int32_t rec_pos;           /* frames recorded so far */
+volatile bool rec_waiting;          /* tap recording armed, waiting for sound */
+volatile bool rec_tap;              /* current recording is a tap (auto trim) */
+volatile bool rec_stereo;           /* mode for the next recording (default mono) */
+volatile bool pool_full;            /* the last recording ran out of pool memory */
+/* ---- global settings (SETTINGS program, /SAMPLER/config.txt) ---- */
+volatile int32_t cfg_thresh_db;     /* auto-trim level in dBFS (-60..-20, default -42) */
+volatile int32_t cfg_monitor;       /* Line In monitor level 0..100 % (default 50) */
+volatile int32_t cfg_thru;          /* keys to DIN MIDI out: 1 on, 0 off */
+volatile int32_t cfg_recstereo;     /* recording mode after power-on: 0 mono (default), 1 stereo */
+volatile int32_t cfg_outmono;       /* output: 0 stereo (default), 1 mono */
+volatile int32_t cfg_master;        /* master volume 0..127 (127 = 100 %, squared): samples, Line In monitor, metronome */
+float master_gain;
+volatile uint32_t cfg_changes;      /* bumped on every settings change (storage saves config.txt) */
+int32_t trim_lvl;                   /* q27 level from cfg_thresh_db */
+int32_t out_peak;                   /* output peak with slow release (display / tools/axo.py status) */
+float mon_gain;
+void cfg_apply(void) {
+   trim_lvl = (int32_t)((float)(1 << 27) * powf(10.0f, cfg_thresh_db / 20.0f));
+   mon_gain = cfg_monitor * 0.01f;
+   master_gain = (cfg_master / 127.0f) * (cfg_master / 127.0f);
+}
+volatile int32_t level;             /* input peak of the last block, 0..32767 */
+volatile int32_t last_rec;          /* last finished slot, -1 = none */
+volatile uint32_t rec_count;        /* increments after every finished recording */
+
+/* ---- per-pad mix (knob domain 0..127; volume 102 = 100 %, pan 64 = center; pitch -12..12 semitones) ----
+   stored values (saved in pads.txt, changed by the editors) and live values (what plays; the players change
+   only these, reset_live() copies the stored values back) */
+volatile int32_t vol_k[NSLOT], pan_k[NSLOT], pitch_k[NSLOT];
+volatile int32_t lvol_k[NSLOT], lpan_k[NSLOT], lpitch_k[NSLOT];
+volatile uint32_t mix_changes;      /* bumped by set_pad / set_cut (storage saves pads.txt) */
+/* cut (non-destructive trim) in frames: stored (saved) and live (what plays); end 0 = end of the sample */
+volatile int32_t cut_s[NSLOT], cut_e[NSLOT], lcut_s[NSLOT], lcut_e[NSLOT];
+int32_t play_end(int s) { int32_t e = lcut_e[s]; return (e <= 0 || e > len[s]) ? len[s] : e; }
+int32_t play_start(int s) { int32_t st = lcut_s[s]; int32_t e = play_end(s); return (st < 0 || st >= e) ? 0 : st; }
+/* cut + envelope belong to the take (saved in take_N.conf by smp/storage): bit per slot that changed */
+volatile uint32_t conf_dirty;
+void conf_mark(int s) { chSysLock(); conf_dirty |= 1u << s; chSysUnlock(); }
+uint32_t conf_take(uint32_t mask) { chSysLock(); uint32_t m = conf_dirty & mask; conf_dirty &= ~mask; chSysUnlock(); return m; }
+void set_cut(int s, int32_t st, int32_t en) { if (s < 0 || s >= NSLOT) return; lcut_s[s] = cut_s[s] = st; lcut_e[s] = cut_e[s] = en; mix_changes++; conf_mark(s); }
+void set_cut_live(int s, int32_t st, int32_t en) { if (s >= 0 && s < NSLOT) { lcut_s[s] = st; lcut_e[s] = en; } }
+void reset_cut(int s) { set_cut(s, 0, 0); }
+/* one-shot envelope per slot: knob values (saved) and frames; decay 0 frames = off */
+volatile int32_t env_a[NSLOT], env_h[NSLOT], env_d[NSLOT];
+int32_t ea_f[NSLOT], eh_f[NSLOT], ed_f[NSLOT];
+void set_env(int s, int a, int h, int d) {
+   if (s < 0 || s >= NSLOT) return;
+   a = a < 0 ? 0 : a > 127 ? 127 : a; h = h < 0 ? 0 : h > 127 ? 127 : h; d = d < 0 ? 0 : d > 127 ? 127 : d;
+   env_a[s] = a; env_h[s] = h; env_d[s] = d;
+   ea_f[s] = a * a * 96000 / (127 * 127);                              /* 0 .. 2 s, fine at the short end */
+   eh_f[s] = h * h * 12 ;                                              /* 0 .. 4 s (127 * 127 * 12 = 193548) */
+   ed_f[s] = d >= 127 ? 0 : 480 + d * d * 12;                          /* 10 ms .. 4 s; 127 = off */
+   mix_changes++; conf_mark(s);
+}
+/* envelope gain of slot s, t frames after the voice started */
+float env_at(int s, int32_t t) {
+   int32_t A = ea_f[s], H = eh_f[s], D = ed_f[s];
+   if (t < A) return (float)t / (float)A;
+   if (!D || t < A + H) return 1.0f;
+   int32_t r = A + H + D - t;
+   if (r <= 0) return 0.0f;
+   float x = (float)r / (float)D;
+   return x * x;                                                       /* fade-out curve */
+}
+float g_mono[NSLOT][2];             /* mono slot: L, R */
+float g_st[NSLOT][4];               /* stereo slot: left->L, left->R, right->L, right->R */
+#define MIX_COLD(n) __attribute__((section(".sram3.text.smp_" #n), noinline))
+float vol_gain(int vk) { return vk <= 102 ? (vk / 102.0f) * (vk / 102.0f) : 1.0f + (vk - 102) / 25.0f; }   /* 0..100 % on 80 % of the knob, then up to 200 % */
+/* gains for volume vk / pan pk: out[0..1] mono L/R, out[2..5] stereo LL LR RL RR */
+MIX_COLD(gains) void gains(int vk, int pk, float *out) {
+   float v = vol_gain(vk);
+   float p = (pk >= 63 && pk <= 65) ? 0.0f : (pk - 64) / 63.0f;                /* small dead zone at center */
+   if (p > 1.0f) p = 1.0f;
+   if (p < -1.0f) p = -1.0f;
+   float pr = p > 0 ? p : 0, pl = p < 0 ? -p : 0;
+   out[0] = v * cosf(pr * 1.5707963f);                 /* mono: balance, center = 1 / 1 */
+   out[1] = v * cosf(pl * 1.5707963f);
+   float xl = -1.0f + 2.0f * pr, xr = 1.0f - 2.0f * pl;   /* stereo: both channels move together */
+   out[2] = v * cosf((xl + 1.0f) * 0.7853982f); out[3] = v * sinf((xl + 1.0f) * 0.7853982f);
+   out[4] = v * cosf((xr + 1.0f) * 0.7853982f); out[5] = v * sinf((xr + 1.0f) * 0.7853982f);
+}
+MIX_COLD(calc_mix) void calc_mix(int s) {
+   float g[6];
+   gains(lvol_k[s], lpan_k[s], g);
+   g_mono[s][0] = g[0]; g_mono[s][1] = g[1];
+   g_st[s][0] = g[2]; g_st[s][1] = g[3]; g_st[s][2] = g[4]; g_st[s][3] = g[5];
+}
+static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+/* editors: stored + live (saved) */
+void set_pad(int s, int vk, int pk, int pt) {
+   if (s < 0 || s >= NSLOT) return;
+   lvol_k[s] = vol_k[s] = clampi(vk, 0, 127);
+   lpan_k[s] = pan_k[s] = clampi(pk, 0, 127);
+   lpitch_k[s] = pitch_k[s] = clampi(pt, -12, 12);
+   calc_mix(s);
+   mix_changes++;
+}
+void set_mix(int s, int vk, int pk) { if (s >= 0 && s < NSLOT) set_pad(s, vk, pk, pitch_k[s]); }
+/* players: live only (not saved) */
+void set_live(int s, int vk, int pk, int pt) {
+   if (s < 0 || s >= NSLOT) return;
+   lvol_k[s] = clampi(vk, 0, 127); lpan_k[s] = clampi(pk, 0, 127); lpitch_k[s] = clampi(pt, -12, 12);
+   calc_mix(s);
+}
+void reset_live(int s) { if (s >= 0 && s < NSLOT) { set_live(s, vol_k[s], pan_k[s], pitch_k[s]); lcut_s[s] = cut_s[s]; lcut_e[s] = cut_e[s]; } }
+void reset_all_live(void) { for (int s = 0; s < NSLOT; s++) reset_live(s); lmet_on = met_on; lmet_bpm = met_bpm; }
+/* sample metronome (PLAY / SAMPLER), own tempo, independent of the groovebox: stored (pads.txt) + live */
+volatile bool met_on, lmet_on;
+volatile int32_t met_bpm, lmet_bpm;
+void set_metro(bool on, int bpm) { lmet_on = met_on = on; lmet_bpm = met_bpm = clampi(bpm, 60, 187); mix_changes++; }
+void set_metro_live(bool on, int bpm) { lmet_on = on; lmet_bpm = clampi(bpm, 60, 187); }
+
+/* ---- voice pool ---- */
+volatile int32_t v_slot[NVOICE];    /* -1 = free */
+volatile int32_t v_pos[NVOICE];
+float v_gain[NVOICE];
+uint32_t v_age[NVOICE];
+uint32_t age_counter;
+float v_rate[NVOICE], v_frac[NVOICE];   /* pitched playback: rate (1 = original), position fraction */
+int32_t v_st[NVOICE];               /* frame the voice started at (cut start, for the fade-in) */
+int32_t v_t[NVOICE];                /* output frames since the voice started (envelope time) */
+int32_t v_end[NVOICE];              /* slice end of this voice (frames), 0 = the pad's live cut end */
+bool v_own[NVOICE]; float v_g[NVOICE][6];  /* voice with its own pan (step pan): gains like gains() */
+
+/* ---- requests, processed at the start of the next k-rate cycle ---- */
+volatile int32_t req_play[NSLOT];   /* velocity, 0 = none */
+volatile int8_t req_pitch[NSLOT];   /* semitones for that hit */
+volatile int16_t req_pan[NSLOT];    /* pan for that hit, -1 = the pad's pan */
+volatile int16_t req_ss[NSLOT], req_se[NSLOT];   /* slice for that hit (0..127 of the sample), -1 = the pad's cut */
+volatile int32_t req_rec_start, req_rec_stop;
+volatile uint32_t req_clear;        /* bit per slot */
+
+/* ---- pool access ---- */
+inline int16_t *lptr(const uint8_t *list, int32_t i) { return pool + ((int32_t)list[i >> BLKBITS] << BLKBITS) + (i & (BLK - 1)); }
+inline int16_t *ptr(int s, int32_t i) { return lptr(blk[s], i); }
+bool ensure_l(uint8_t *list, int bi) {   /* make sure block bi of a list exists; any thread */
+   if (bi < 0 || bi >= MAXBLK) return false;
+   if (list[bi] != NOBLK) return true;
+   bool ok = false;
+   chSysLock();
+   for (int w = 0; w < NBLKW && !ok; w++) {
+      if (used[w] == 0xFFFFFFFFu) continue;
+      int b = __builtin_ctz(~used[w]), idx = w * 32 + b;
+      if (idx >= NBLK) break;
+      used[w] |= 1u << b; list[bi] = (uint8_t)idx; free_blocks--; ok = true;
+   }
+   chSysUnlock();
+   return ok;
+}
+void release_l(uint8_t *list, int from) {   /* free blocks from..end of a list */
+   chSysLock();
+   for (int bi = from < 0 ? 0 : from; bi < MAXBLK; bi++) {
+      int idx = list[bi];
+      if (idx == NOBLK) continue;
+      used[idx >> 5] &= ~(1u << (idx & 31)); free_blocks++; list[bi] = NOBLK;
+   }
+   chSysUnlock();
+}
+bool ensure(int s, int bi) { return ensure_l(blk[s], bi); }
+void release(int s, int from) { release_l(blk[s], from); }
+/* contiguous int16 of a 16-bit slot from index i (to the block end); NULL if not allocated */
+int16_t *span(int s, int32_t i, int32_t *n) {
+   if (blk[s][i >> BLKBITS] == NOBLK) { *n = 0; return 0; }
+   *n = BLK - (i & (BLK - 1));
+   return ptr(s, i);
+}
+void loaded(int s, int32_t frames, int c) {   /* storage filled slot s (16 bit): publish it, free unused blocks */
+   reset_cut(s);
+   ch[s] = (uint8_t)c;
+   release(s, (int)(((int64_t)frames * c + BLK - 1) >> BLKBITS));
+   len[s] = frames;
+}
+
+/* ---- sequential PCM reader for threads (storage WAV writer, display) ---- */
+struct Rd { int s; int32_t f; };
+void rd_open(Rd &r, int s) { r.s = s; r.f = 0; }
+int rd_read(Rd &r, int16_t *dst, int n) {     /* n frames, interleaved; returns frames read */
+   int s = r.s, c = ch[s];
+   int32_t left = len[s] - r.f;
+   if (n > left) n = left;
+   for (int i = 0; i < n; i++, r.f++) for (int cc = 0; cc < c; cc++) dst[i * c + cc] = *ptr(s, r.f * c + cc);
+   return n;
+}
+Rd rdr[2];                                    /* 0 = storage thread, 1 = display thread */
+void rd_begin(int k, int s) { rd_open(rdr[k], s); }
+int rd_get(int k, int16_t *dst, int n) { return rd_read(rdr[k], dst, n); }
+
+/* ---- API ---- */
+void trigger_s(int slot, int vel, int pitch, int pan, int ss, int se) {
+   if (slot < 0 || slot >= NSLOT || vel <= 0) return;
+   req_pitch[slot] = (int8_t)pitch; req_pan[slot] = (int16_t)pan; req_ss[slot] = (int16_t)ss; req_se[slot] = (int16_t)se;
+   req_play[slot] = vel;
+}
+void trigger_x(int slot, int vel, int pitch, int pan) { trigger_s(slot, vel, pitch, pan, -1, -1); }
+void trigger_p(int slot, int vel, int pitch) { trigger_x(slot, vel, pitch, -1); }
+void trigger(int slot, int vel) { trigger_p(slot, vel, 0); }
+void rec_start(int slot) { if (slot >= 0 && slot < NSLOT) req_rec_start = slot; }
+void rec_stop(int slot) { if (slot >= 0 && slot < NSLOT) req_rec_stop = slot; }
+void clear(int slot) { if (slot >= 0 && slot < NSLOT) req_clear |= 1u << slot; }
+bool playing(int slot) { for (int v = 0; v < NVOICE; v++) if (v_slot[v] == slot) return true; return false; }
+void toggle_stereo(void) { rec_stereo = !rec_stereo; }
+
+/* ---- recording internals ---- */
+int32_t rec_mode;
+volatile int32_t rch;               /* channels of the running recording */
+int32_t first_loud, last_loud;      /* frame indices, -1 = none yet */
+int32_t shift_by, shift_done;       /* moving frames [shift_by, rec_pos) down to 0; shift_done frames copied */
+int16_t ring_tmp[REC_PREROLL * 2];
+
+void do_shift(int32_t maxn) {       /* trims the start in chunks; new frames keep landing at rec_pos */
+   if (shift_by <= 0 || rec_slot < 0) return;
+   int s = rec_slot;
+   int32_t todo = (rec_pos - shift_by) - shift_done;
+   if (todo > maxn) todo = maxn;
+   int32_t d = shift_done * rch, o = shift_by * rch, n = todo * rch;
+   for (int32_t i = 0; i < n; i++) *ptr(s, d + i) = *ptr(s, d + o + i);
+   shift_done += todo;
+   if (shift_done >= rec_pos - shift_by) {
+      rec_pos -= shift_by;
+      if (first_loud >= 0) first_loud -= shift_by;
+      if (last_loud >= 0) last_loud -= shift_by;
+      shift_by = 0;
+   }
+}
+
+void stop_all(void) { for (int v = 0; v < NVOICE; v++) v_slot[v] = -1; for (int s = 0; s < NSLOT; s++) req_play[s] = 0; }   /* panic: every voice + pending hits */
+void stop_slot(int slot) { for (int v = 0; v < NVOICE; v++) if (v_slot[v] == slot) v_slot[v] = -1; }
+int voice_cost(int s) { return ch[s] == 2 ? COST_PCM_ST : COST_PCM_MONO; }
+int voice_cost_v(int v) { int c = voice_cost(v_slot[v]); return v_rate[v] != 1.0f ? c + c / 2 : c; }   /* pitched: +50 % */
+int oldest_voice(void) {
+   int best = -1;
+   for (int v = 0; v < NVOICE; v++) if (v_slot[v] >= 0 && (best < 0 || (int32_t)(v_age[v] - v_age[best]) < 0)) best = v;
+   return best;
+}
+MIX_COLD(start_voice) void start_voice(int slot, int vel, int pitch, int pan, int ss, int se) {
+   /* load guard: steal the oldest voices until the new one fits into the DSP budget */
+   int need = voice_cost(slot), sum = 0;
+   if (pitch + lpitch_k[slot]) need += need / 2;
+   for (int v = 0; v < NVOICE; v++) if (v_slot[v] >= 0) sum += voice_cost_v(v);
+   while (sum + need > VOICE_BUDGET) {
+      int o = oldest_voice();
+      if (o < 0) break;
+      sum -= voice_cost_v(o);
+      v_slot[o] = -1;
+   }
+   int best = -1;
+   for (int v = 0; v < NVOICE; v++) if (v_slot[v] < 0) { best = v; break; }
+   if (best < 0) best = oldest_voice();              /* all busy: steal the oldest */
+   v_pos[best] = play_start(slot);
+   v_end[best] = 0;
+   if (ss >= 0 || se >= 0) {                                         /* step slice: 0..127 of the whole sample */
+      int32_t n = len[slot];
+      int32_t a = ss >= 0 ? (int32_t)((int64_t)ss * n / 127) : v_pos[best];
+      int32_t b = se >= 0 ? (int32_t)((int64_t)se * n / 127) : play_end(slot);
+      if (b > n) b = n;
+      if (a > b - 64) a = b - 64;
+      if (a < 0) a = 0;
+      v_pos[best] = a; v_end[best] = b;
+   }
+   v_st[best] = v_pos[best];
+   v_t[best] = 0;
+   v_own[best] = pan >= 0;
+   if (pan >= 0) gains(lvol_k[slot], pan, v_g[best]);
+   pitch += lpitch_k[slot];                          /* step pitch + pad pitch */
+   if (pitch > 24) pitch = 24;
+   if (pitch < -24) pitch = -24;
+   v_rate[best] = pitch ? exp2f((float)pitch / 12.0f) : 1.0f;
+   v_frac[best] = 0.0f;
+   v_gain[best] = (float)vel / 127.0f;
+   v_age[best] = age_counter++;
+   v_slot[best] = slot;
+}
+void finish_rec(void) {
+   int s = rec_slot;
+   if (s < 0) return;
+   if (shift_by > 0) do_shift(NBLK * BLK);          /* rare: finished right after the tap */
+   int32_t n = rec_pos;
+   if (rec_mode == RM_TAPWAIT) n = 0;               /* tapped, but nothing came in */
+   else if (rec_mode == RM_TAP) n = last_loud < 0 ? 0 : (last_loud + REC_TAIL < rec_pos ? last_loud + REC_TAIL : rec_pos);
+   ch[s] = (uint8_t)rch;
+   release(s, (int)(((int64_t)n * rch + BLK - 1) >> BLKBITS));   /* give back what was not used */
+   len[s] = n;
+   reset_cut(s);                                    /* a new take plays in full */
+   rec_slot = -1;
+   rec_waiting = false;
+   rec_tap = false;
+   rec_mode = RM_PRESS;
+   if (n > 0) { last_rec = s; rec_count++; }
+}
+/* write frame f of the running recording; false = pool full */
+bool rec_put(int32_t f, int16_t l, int16_t r) {
+   int32_t i = f * rch;
+   if (blk[rec_slot][i >> BLKBITS] == NOBLK && !ensure(rec_slot, i >> BLKBITS)) return false;
+   *ptr(rec_slot, i) = l;
+   if (rch == 2) *ptr(rec_slot, i + 1) = r;            /* same block: BLK is even */
+   return true;
+}
+]]></code.declaration>
+      <code.init><![CDATA[
+conf_dirty = 0;
+static int16_t _pool[NBLK * BLK] __attribute__ ((section (".sdram"), aligned (8)));
+pool = &_pool[0];
+for (int w = 0; w < NBLKW; w++) used[w] = 0;
+free_blocks = NBLK;
+for (int s = 0; s < NSLOT; s++) {
+   for (int b = 0; b < MAXBLK; b++) blk[s][b] = NOBLK;
+   len[s] = 0; ch[s] = 1; gen[s] = 0; req_play[s] = 0;
+   vol_k[s] = lvol_k[s] = 102; pan_k[s] = lpan_k[s] = 64; pitch_k[s] = lpitch_k[s] = 0; calc_mix(s);
+   cut_s[s] = cut_e[s] = lcut_s[s] = lcut_e[s] = 0;
+   set_env(s, 0, 0, 127);
+}
+mix_changes = 0; conf_dirty = 0;
+met_on = lmet_on = false; met_bpm = lmet_bpm = 100;
+for (int v = 0; v < NVOICE; v++) { v_slot[v] = -1; v_pos[v] = 0; v_gain[v] = 0.0f; v_age[v] = 0; v_rate[v] = 1.0f; v_frac[v] = 0.0f; v_own[v] = false; v_st[v] = 0; v_end[v] = 0; v_t[v] = 0; }
+for (int s = 0; s < NSLOT; s++) { req_pitch[s] = 0; req_pan[s] = -1; req_ss[s] = req_se[s] = -1; }
+age_counter = 0;
+rec_slot = -1; rec_pos = 0; rec_waiting = false; rec_tap = false; rec_stereo = false; pool_full = false; rch = 1;
+rec_mode = RM_PRESS; first_loud = -1; last_loud = -1; shift_by = 0; shift_done = 0;
+level = 0; out_peak = 0; last_rec = -1; rec_count = 0;
+cfg_thresh_db = -42; cfg_monitor = 50; cfg_thru = 1; cfg_recstereo = 0; cfg_outmono = 0; cfg_master = 127; cfg_changes = 0; cfg_apply();
+req_rec_start = -1; req_rec_stop = -1; req_clear = 0;
+]]></code.init>
+      <code.krate><![CDATA[
+float master = (float)param_gain / (float)(1 << 27);
+
+/* --- requests --- */
+if (req_clear) {
+   uint32_t m = req_clear; req_clear = 0;
+   for (int s = 0; s < NSLOT; s++) if ((m & (1u << s)) && s != rec_slot) { stop_slot(s); len[s] = 0; gen[s]++; release(s, 0); }
+}
+if (req_rec_start >= 0) {
+   int s = req_rec_start; req_rec_start = -1;
+   if (s == rec_slot && rec_mode != RM_PRESS) {
+      finish_rec();                          /* second tap ends an auto-trim recording */
+   } else {
+      if (rec_slot >= 0) finish_rec();       /* one recording at a time */
+      stop_slot(s);                          /* its memory gets reused */
+      len[s] = 0;
+      gen[s]++;
+      release(s, 0);
+      rch = rec_stereo ? 2 : 1;
+      rec_pos = 0;
+      rec_mode = RM_PRESS; rec_waiting = false; rec_tap = false;
+      first_loud = -1; last_loud = -1; shift_by = 0; shift_done = 0;
+      pool_full = !ensure(s, 0);             /* the pre-roll ring lives in block 0 */
+      if (!pool_full) rec_slot = s;
+   }
+}
+if (req_rec_stop >= 0) {
+   int s = req_rec_stop; req_rec_stop = -1;
+   if (s == rec_slot && rec_mode == RM_PRESS) {
+      if (rec_pos >= REC_TAPLEN) finish_rec();   /* held: raw take */
+      else {
+         rec_tap = true;
+         if (first_loud < 0) { rec_mode = RM_TAPWAIT; rec_waiting = true; rec_pos = 0; }   /* wait for sound */
+         else { rec_mode = RM_TAP; shift_by = first_loud > REC_PREROLL ? first_loud - REC_PREROLL : 0; shift_done = 0; }
+      }
+   }                                         /* release of a tap / second tap: nothing to do */
+}
+do_shift(REC_SHIFT_CHUNK);
+int32_t lvl = param_thresh > 0 ? param_thresh : trim_lvl;   /* param overrides the setting */
+for (int s = 0; s < NSLOT; s++) {
+   int v = req_play[s];
+   if (v) { req_play[s] = 0; if (s != rec_slot && len[s] > 0) start_voice(s, v, req_pitch[s], req_pan[s], req_ss[s], req_se[s]); }
+}
+
+/* --- audio --- */
+int32_t peak = 0, nvoices = 0;
+for (int v = 0; v < NVOICE; v++) if (v_slot[v] >= 0) nvoices++;
+for (int j = 0; j < BUFSIZE; j++) {
+   int32_t il = inlet_inl[j], ir = inlet_inr[j];
+   int32_t al = il < 0 ? -il : il, ar = ir < 0 ? -ir : ir;
+   int32_t a;
+   int16_t sl, sr;
+   if (rch == 2) { a = al > ar ? al : ar; sl = (int16_t)__SSAT(il >> 12, 16); sr = (int16_t)__SSAT(ir >> 12, 16); }
+   else { int32_t in = (il >> 1) + (ir >> 1); a = in < 0 ? -in : in; sl = sr = (int16_t)__SSAT(in >> 12, 16); }
+   if (a > peak) peak = a;
+   if (rec_slot >= 0) {
+      int s = rec_slot;
+      if (rec_mode == RM_TAPWAIT) {
+         if (a > lvl) {                      /* sound: unroll the pre-roll ring, oldest frame first */
+            int32_t w = rec_pos, n = REC_PREROLL * rch;
+            for (int i = 0; i < n; i++) ring_tmp[i] = *ptr(s, (w * rch + i) % n);
+            for (int i = 0; i < n; i++) *ptr(s, i) = ring_tmp[i];
+            rec_put(REC_PREROLL, sl, sr);
+            first_loud = last_loud = REC_PREROLL;
+            rec_pos = REC_PREROLL + 1;
+            rec_mode = RM_TAP; rec_waiting = false;
+         } else {
+            rec_put(rec_pos, sl, sr);        /* ring inside block 0 */
+            if (++rec_pos >= REC_PREROLL) rec_pos = 0;
+         }
+      } else {
+         if (a > lvl && first_loud < 0) first_loud = rec_pos;
+         if (a > ((lvl * 5) >> 5)) last_loud = rec_pos;   /* 'still sounding' = lvl * 0.156 (-16 dB) */
+         if (!rec_put(rec_pos, sl, sr)) { pool_full = true; finish_rec(); }
+         else {
+            rec_pos++;
+            if (rec_mode == RM_TAP && last_loud >= 0 && rec_pos - last_loud > REC_SILENCE) finish_rec();
+         }
+      }
+   }
+}
+
+/* --- playback: voice by voice, one block each (state in locals) --- */
+float mixl[BUFSIZE], mixr[BUFSIZE];
+for (int j = 0; j < BUFSIZE; j++) { mixl[j] = 0.0f; mixr[j] = 0.0f; }
+for (int v = 0; v < NVOICE; v++) {
+   int32_t s = v_slot[v];
+   if (s < 0) continue;
+   int32_t p = v_pos[v], n = v_end[v] ? v_end[v] : play_end(s), st0 = v_st[v];   /* slice end, or the live cut end */
+   if (p >= n) { v_slot[v] = -1; continue; }
+   int c = ch[s];
+   int cnt = n - p < BUFSIZE ? n - p : BUFSIZE;
+   float g = v_gain[v];
+   float e0 = 1.0f, de = 0.0f;                             /* slot envelope: gain at the block start + step per frame */
+   bool shaped = false;
+   {
+      int32_t A = ea_f[s], D = ed_f[s], t = v_t[v];
+      v_t[v] = t + BUFSIZE;
+      if (D && t >= A + eh_f[s] + D) { v_slot[v] = -1; continue; }   /* faded out */
+      if (t < A || (D && t + BUFSIZE > A + eh_f[s])) {
+         shaped = true;
+         e0 = env_at(s, t);
+         de = (env_at(s, t + BUFSIZE) - e0) * (1.0f / BUFSIZE);
+      }
+   }
+   float a0, a1, a2 = 0.0f, a3 = 0.0f;                     /* slot volume / pan */
+   if (v_own[v]) { if (c == 2) { a0 = v_g[v][2]; a1 = v_g[v][3]; a2 = v_g[v][4]; a3 = v_g[v][5]; } else { a0 = v_g[v][0]; a1 = v_g[v][1]; } }
+   else if (c == 2) { a0 = g_st[s][0]; a1 = g_st[s][1]; a2 = g_st[s][2]; a3 = g_st[s][3]; }
+   else { a0 = g_mono[s][0]; a1 = g_mono[s][1]; }
+   if (v_rate[v] != 1.0f) {                                /* pitched: linear interpolation */
+      float r = v_rate[v], fr = v_frac[v];
+      bool done = false;
+      for (int j = 0; j < BUFSIZE; j++) {
+         if (p >= n - 1) { done = true; break; }
+         float e = g * (e0 + de * (float)j);
+         if (p - st0 < DECLICK) e *= (float)(p - st0) * (1.0f / DECLICK);
+         int32_t rem = n - 1 - p;
+         if (rem < DECLICK) e *= (float)rem * (1.0f / DECLICK);
+         float xl, xr;
+         if (c == 2) {
+            const int16_t *f0 = ptr(s, 2 * p), *f1 = ptr(s, 2 * p + 2);
+            xl = (float)f0[0] + (float)(f1[0] - f0[0]) * fr; xr = (float)f0[1] + (float)(f1[1] - f0[1]) * fr;
+         } else {
+            float x0 = (float)*ptr(s, p), x1 = (float)*ptr(s, p + 1);
+            xl = xr = x0 + (x1 - x0) * fr;
+         }
+         xl *= e; xr *= e;
+         if (c == 2) { mixl[j] += xl * a0 + xr * a2; mixr[j] += xl * a1 + xr * a3; }
+         else { mixl[j] += xl * a0; mixr[j] += xl * a1; }
+         fr += r;
+         while (fr >= 1.0f) { fr -= 1.0f; p++; }
+      }
+      v_frac[v] = fr;
+      if (done || p >= n - 1) v_slot[v] = -1; else v_pos[v] = p;
+      continue;
+   }
+   float env[BUFSIZE];
+   bool edge = shaped || p - st0 < DECLICK || n - (p + cnt) < DECLICK;   /* envelope, or fade in/out at the cut points (1.3 ms) */
+   if (edge) for (int j = 0; j < cnt; j++) {
+      int32_t q = p + j - st0, rem = n - 1 - (p + j);
+      float e = 1.0f;
+      if (q < DECLICK) e *= (float)q * (1.0f / DECLICK);
+      if (rem < DECLICK) e *= (float)rem * (1.0f / DECLICK);
+      env[j] = e * g * (e0 + de * (float)j);
+   }
+   {
+      int32_t i = p * c;
+      for (int j = 0; j < cnt; ) {                          /* contiguous runs inside a pool block */
+         int32_t run = (BLK - (i & (BLK - 1))) / c;
+         if (run > cnt - j) run = cnt - j;
+         const int16_t *b = ptr(s, i);
+         if (c == 2) for (int r = 0; r < run; r++, j++) {
+            float gg = edge ? env[j] : g, xl = (float)b[2 * r] * gg, xr = (float)b[2 * r + 1] * gg;
+            mixl[j] += xl * a0 + xr * a2; mixr[j] += xl * a1 + xr * a3;
+         }
+         else for (int r = 0; r < run; r++, j++) { float x = (float)b[r] * (edge ? env[j] : g); mixl[j] += x * a0; mixr[j] += x * a1; }
+         i += run * c;
+      }
+   }
+   p += cnt;
+   if (p >= n) v_slot[v] = -1; else v_pos[v] = p;
+}
+for (int j = 0; j < BUFSIZE; j++) {
+   outlet_left[j]  = __SSAT((int32_t)((mixl[j] * master * 4096.0f + (float)inlet_inl[j] * mon_gain) * master_gain), 28);   /* (samples + Line In monitor) x master volume */
+   outlet_right[j] = __SSAT((int32_t)((mixr[j] * master * 4096.0f + (float)inlet_inr[j] * mon_gain) * master_gain), 28);
+}
+{
+   int32_t op = 0;
+   for (int j = 0; j < BUFSIZE; j++) { int32_t l = outlet_left[j], r = outlet_right[j]; l = l < 0 ? -l : l; r = r < 0 ? -r : r; if (l > op) op = l; if (r > op) op = r; }
+   op >>= 12;
+   out_peak = op > out_peak ? op : out_peak - (out_peak >> 11) - (out_peak > 0);   /* about 1 s back to zero */
+}
+disp_outpeak = out_peak;
+level = peak >> 12;
+disp_recslot = rec_slot + 1;
+disp_voices = nvoices;
+]]></code.krate>
+   </obj.normal>
+</objdefs>

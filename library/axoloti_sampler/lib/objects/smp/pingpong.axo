@@ -1,0 +1,67 @@
+<objdefs appVersion="1.1.0">
+   <obj.normal id="pingpong" uuid="756b67e7-159b-477e-9533-683cb1bd81a9">
+      <sDescription>Stereo test signal: a beep that alternates LEFT, RIGHT, LEFT, RIGHT ...
+Left beeps are lower (pitch), right beeps are higher (1.5x pitch), so the side can also be told apart by ear on mono speakers.
+Use with audio/out stereo (NOT with smp/out main / out cue - those make Line Out mono).</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets/>
+      <outlets>
+         <frac32buffer.bipolar name="left"/>
+         <frac32buffer.bipolar name="right"/>
+      </outlets>
+      <displays>
+         <bool32 name="isleft" description="lights while the current beep is on the left"/>
+      </displays>
+      <params>
+         <bool32.tgl name="on"/>
+         <int32 name="bpm" description="beeps per minute (each beep alternates side)">
+            <MinValue i="20"/>
+            <MaxValue i="480"/>
+         </int32>
+         <int32 name="pitch" description="left beep in Hz, right = 1.5x. 0 = 600 Hz">
+            <MinValue i="0"/>
+            <MaxValue i="4000"/>
+         </int32>
+         <frac32.u.map name="volume"/>
+      </params>
+      <attribs/>
+      <includes/>
+      <code.declaration><![CDATA[
+uint32_t count;
+bool side;           /* false = left, true = right */
+uint32_t phase, inc;
+float env;
+]]></code.declaration>
+      <code.init><![CDATA[
+count = 0xFFFFFFF;   /* first beep immediately */
+side = true;         /* toggles to left on the first beep */
+phase = 0; inc = 0;
+env = 0.0f;
+]]></code.init>
+      <code.krate><![CDATA[
+int32_t bpm = param_bpm < 20 ? 120 : param_bpm;
+uint32_t period = (48000u * 60u) / bpm;
+bool on = param_on > 0;
+float vol = (float)param_volume / (float)(1 << 27);
+float f0 = (param_pitch < 50) ? 600.0f : (float)param_pitch;
+
+for (int i = 0; i < BUFSIZE; i++) {
+   if (on && ++count >= period) {
+      count = 0;
+      side = !side;
+      env = 1.0f;
+      inc = (uint32_t)((side ? f0 * 1.5f : f0) / 48000.0f * 4294967296.0f);
+      phase = 0;
+   }
+   phase += inc;
+   int32_t s = (int32_t)((float)(sin_q31(phase) >> 4) * env * vol);
+   outlet_left[i]  = side ? 0 : s;
+   outlet_right[i] = side ? s : 0;
+   env *= 0.9997f;   /* ~80 ms decay: a short "peep" */
+}
+if (!on) { count = 0xFFFFFFF; side = true; }
+disp_isleft = !side;
+]]></code.krate>
+   </obj.normal>
+</objdefs>

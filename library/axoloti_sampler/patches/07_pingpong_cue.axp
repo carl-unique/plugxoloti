@@ -1,0 +1,270 @@
+<patch-1.0 appVersion="1.1.0">
+   <comment type="patch/comment" x="14" y="14" text="Ping-pong + headphone-only metronome. The codec has only 2 channels, so the ping-pong is folded to MONO (out main)."/>
+   <comment type="patch/comment" x="14" y="28" text="Expect: Line Out = low/high beeps on BOTH sides, no click. Headphones = beeps on both ears + metronome click on the LEFT ear."/>
+   <patchobj type="patch/object" uuid="756b67e7-159b-477e-9533-683cb1bd81a9" name="pp" x="14" y="70">
+      <params>
+         <bool32.tgl name="on" value="1"/>
+         <int32 name="bpm" value="120"/>
+         <int32 name="pitch" value="600"/>
+         <frac32.u.map name="volume" value="32.0"/>
+      </params>
+      <attribs/>
+      <object id="patch/object" uuid="756b67e7-159b-477e-9533-683cb1bd81a9">
+      <sDescription>Stereo test signal: a beep that alternates LEFT, RIGHT, LEFT, RIGHT ...
+Left beeps are lower (pitch), right beeps are higher (1.5x pitch), so the side can also be told apart by ear on mono speakers.
+Use with audio/out stereo (NOT with smp/out main / out cue - those make Line Out mono).</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets/>
+      <outlets>
+         <frac32buffer.bipolar name="left"/>
+         <frac32buffer.bipolar name="right"/>
+      </outlets>
+      <displays>
+         <bool32 name="isleft" description="lights while the current beep is on the left"/>
+      </displays>
+      <params>
+         <bool32.tgl name="on"/>
+         <int32 name="bpm" description="beeps per minute (each beep alternates side)">
+            <MinValue i="20"/>
+            <MaxValue i="480"/>
+         </int32>
+         <int32 name="pitch" description="left beep in Hz, right = 1.5x. 0 = 600 Hz">
+            <MinValue i="0"/>
+            <MaxValue i="4000"/>
+         </int32>
+         <frac32.u.map name="volume"/>
+      </params>
+      <attribs/>
+      <includes/>
+      <code.declaration><![CDATA[
+uint32_t count;
+bool side;           /* false = left, true = right */
+uint32_t phase, inc;
+float env;
+]]></code.declaration>
+      <code.init><![CDATA[
+count = 0xFFFFFFF;   /* first beep immediately */
+side = true;         /* toggles to left on the first beep */
+phase = 0; inc = 0;
+env = 0.0f;
+]]></code.init>
+      <code.krate><![CDATA[
+int32_t bpm = param_bpm < 20 ? 120 : param_bpm;
+uint32_t period = (48000u * 60u) / bpm;
+bool on = param_on > 0;
+float vol = (float)param_volume / (float)(1 << 27);
+float f0 = (param_pitch < 50) ? 600.0f : (float)param_pitch;
+
+for (int i = 0; i < BUFSIZE; i++) {
+   if (on && ++count >= period) {
+      count = 0;
+      side = !side;
+      env = 1.0f;
+      inc = (uint32_t)((side ? f0 * 1.5f : f0) / 48000.0f * 4294967296.0f);
+      phase = 0;
+   }
+   phase += inc;
+   int32_t s = (int32_t)((float)(sin_q31(phase) >> 4) * env * vol);
+   outlet_left[i]  = side ? 0 : s;
+   outlet_right[i] = side ? s : 0;
+   env *= 0.9997f;   /* ~80 ms decay: a short "peep" */
+}
+if (!on) { count = 0xFFFFFFF; side = true; }
+disp_isleft = !side;
+]]></code.krate>
+   </object>
+   </patchobj>
+   <patchobj type="patch/object" uuid="c21dbfc7-8bf0-44c4-b06e-7339a005212b" name="click" x="14" y="238">
+      <params>
+         <bool32.tgl name="on" value="1"/>
+         <int32 name="bpm" value="90"/>
+         <frac32.u.map name="volume" value="24.0"/>
+         <int32 name="pitch" value="2000"/>
+      </params>
+      <attribs/>
+      <object id="patch/object" uuid="c21dbfc7-8bf0-44c4-b06e-7339a005212b">
+      <sDescription>Simple click metronome. 4/4: beat 1 is a higher (1.5x pitch), louder click. Pitch adjustable.
+Outputs the click as audio and a short trigger per beat.</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets/>
+      <outlets>
+         <frac32buffer.bipolar name="out" description="click audio"/>
+         <bool32.pulse name="beat" description="pulse on every beat"/>
+      </outlets>
+      <displays>
+         <int32.label name="beatnr" description="current beat 1..4"/>
+      </displays>
+      <params>
+         <bool32.tgl name="on"/>
+         <int32 name="bpm">
+            <MinValue i="40"/>
+            <MaxValue i="240"/>
+         </int32>
+         <frac32.u.map name="volume"/>
+         <int32 name="pitch" description="click frequency in Hz (beat 1 = 1.5x). 0 = 1000 Hz">
+            <MinValue i="0"/>
+            <MaxValue i="4000"/>
+         </int32>
+      </params>
+      <attribs/>
+      <includes/>
+      <code.declaration><![CDATA[
+uint32_t count;      /* samples since last beat */
+uint32_t beat;       /* 0..3 */
+uint32_t phase, inc; /* click oscillator */
+float env;
+bool pulse;
+]]></code.declaration>
+      <code.init><![CDATA[
+count = 0xFFFFFFF; /* first beat fires immediately */
+beat = 3;
+phase = 0; inc = 0;
+env = 0.0f;
+pulse = false;
+]]></code.init>
+      <code.krate><![CDATA[
+int32_t bpm = param_bpm < 40 ? 120 : param_bpm;   /* 0 = not set yet -> 120 */
+uint32_t period = (48000u * 60u) / bpm;
+bool on = param_on > 0;
+float vol = (float)param_volume / (float)(1 << 27);
+outlet_beat = 0;
+
+for (int i = 0; i < BUFSIZE; i++) {
+   if (on && ++count >= period) {
+      count = 0;
+      beat = (beat + 1) & 3;
+      env = (beat == 0) ? 1.0f : 0.6f;
+      float f = (param_pitch < 50) ? 1000.0f : (float)param_pitch;
+      if (beat == 0) f *= 1.5f;
+      inc = (uint32_t)(f / 48000.0f * 4294967296.0f);
+      phase = 0;
+      outlet_beat = 1;
+   }
+   phase += inc;
+   int32_t s = sin_q31(phase) >> 4;                 /* q27 full scale */
+   outlet_out[i] = (int32_t)((float)s * env * vol);
+   env *= 0.9985f;                                  /* ~15 ms decay at 48 kHz */
+}
+if (!on) { count = 0xFFFFFFF; beat = 3; }
+disp_beatnr = beat + 1;
+]]></code.krate>
+   </object>
+   </patchobj>
+   <patchobj type="patch/object" uuid="2026b38a-07c6-4e13-b35c-a037f7241f15" name="outmain" x="252" y="70">
+      <params/>
+      <attribs/>
+      <object id="patch/object" uuid="2026b38a-07c6-4e13-b35c-a037f7241f15">
+      <sDescription>MAIN output: goes to Line Out (left + right, mono) and to both headphone ears.
+Stereo sources can be connected to left/right - they are folded to mono ((L+R)/2). A mono source: use only "left".
+Use together with smp/out cue (headphones only). Do not combine with audio/out stereo or smp/cue split.
+Sets the codec routing itself (same as smp/cue split) and restores the firmware routing when the patch stops.</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets>
+         <frac32buffer name="left" description="main signal (or left half of a stereo source)"/>
+         <frac32buffer name="right" description="right half of a stereo source (optional)"/>
+      </inlets>
+      <outlets/>
+      <displays>
+         <frac32.vbar name="vu" description="output level"/>
+      </displays>
+      <params/>
+      <attribs/>
+      <includes/>
+      <code.declaration><![CDATA[
+/* ADAU1961 playback mixers, see protocol.md section 3.4/3.5 */
+static void route_main_cue(void) {
+   ADAU1961_WriteRegister(0x401C, 0x61); /* mixer 3 = DAC L (main) + DAC R (cue) -> headphones L */
+   ADAU1961_WriteRegister(0x401E, 0x21); /* mixer 4 = DAC L (main)              -> headphones R */
+   ADAU1961_WriteRegister(0x4020, 0x11); /* line out L = mixer 4, +6 dB */
+   ADAU1961_WriteRegister(0x4021, 0x11); /* line out R = mixer 4, +6 dB */
+}
+static void route_default(void) {
+   ADAU1961_WriteRegister(0x401C, 0x21);
+   ADAU1961_WriteRegister(0x401E, 0x41);
+   ADAU1961_WriteRegister(0x4020, 0x05);
+   ADAU1961_WriteRegister(0x4021, 0x11);
+}
+]]></code.declaration>
+      <code.init><![CDATA[route_main_cue();]]></code.init>
+      <code.dispose><![CDATA[route_default();]]></code.dispose>
+      <code.krate><![CDATA[
+for (int j = 0; j < BUFSIZE; j++) {
+   int32_t m = (inlet_left[j] >> 1) + (inlet_right[j] >> 1);
+   AudioOutputLeft[j] += __SSAT(m, 28);
+}
+disp_vu = (inlet_left[0] >> 1) + (inlet_right[0] >> 1);
+]]></code.krate>
+   </object>
+   </patchobj>
+   <patchobj type="patch/object" uuid="4550f64b-45f0-4a52-b29f-a8a90c89ace6" name="outcue" x="252" y="238">
+      <params/>
+      <attribs/>
+      <object id="patch/object" uuid="4550f64b-45f0-4a52-b29f-a8a90c89ace6">
+      <sDescription>CUE output: heard ONLY on the headphones (left ear), never on Line Out. For metronome / pre-listen.
+Use together with smp/out main. Do not combine with audio/out stereo or smp/cue split.
+Sets the codec routing itself and restores the firmware routing when the patch stops.</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets>
+         <frac32buffer name="cue" description="signal for the headphones only"/>
+      </inlets>
+      <outlets/>
+      <displays>
+         <frac32.vbar name="vu" description="cue level"/>
+      </displays>
+      <params/>
+      <attribs/>
+      <includes/>
+      <code.declaration><![CDATA[
+/* same routing as smp/out main - writing it twice is harmless */
+static void route_main_cue(void) {
+   ADAU1961_WriteRegister(0x401C, 0x61);
+   ADAU1961_WriteRegister(0x401E, 0x21);
+   ADAU1961_WriteRegister(0x4020, 0x11);
+   ADAU1961_WriteRegister(0x4021, 0x11);
+}
+static void route_default(void) {
+   ADAU1961_WriteRegister(0x401C, 0x21);
+   ADAU1961_WriteRegister(0x401E, 0x41);
+   ADAU1961_WriteRegister(0x4020, 0x05);
+   ADAU1961_WriteRegister(0x4021, 0x11);
+}
+]]></code.declaration>
+      <code.init><![CDATA[route_main_cue();]]></code.init>
+      <code.dispose><![CDATA[route_default();]]></code.dispose>
+      <code.krate><![CDATA[
+for (int j = 0; j < BUFSIZE; j++) {
+   AudioOutputRight[j] += __SSAT(inlet_cue[j], 28);
+}
+disp_vu = inlet_cue[0];
+]]></code.krate>
+   </object>
+   </patchobj>
+   <nets>
+      <net>
+         <source obj="pp" outlet="left"/>
+         <dest obj="outmain" inlet="left"/>
+      </net>
+      <net>
+         <source obj="pp" outlet="right"/>
+         <dest obj="outmain" inlet="right"/>
+      </net>
+      <net>
+         <source obj="click" outlet="out"/>
+         <dest obj="outcue" inlet="cue"/>
+      </net>
+   </nets>
+   <settings>
+      <subpatchmode>no</subpatchmode>
+   </settings>
+   <notes><![CDATA[Generated by tools/build_patch.py - edit lib/objects/ and rebuild]]></notes>
+   <windowPos>
+      <x>100</x>
+      <y>100</y>
+      <width>800</width>
+      <height>500</height>
+   </windowPos>
+</patch-1.0>

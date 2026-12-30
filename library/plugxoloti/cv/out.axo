@@ -1,0 +1,4 @@
+<objdefs><obj.normal id="out" uuid="c8d27d23ca215e169422caf5a1ae14e8"><sDescription>CV output to the DAW (VST3 control voltage buses CV Out 1-8)</sDescription><author>Plugxoloti</author><license>GPL</license>
+<inlets><frac32buffer name="in" description="signal"/></inlets><outlets></outlets><displays><frac32.vu name="level"/></displays><params/>
+<attribs><combo name="channel"><MenuEntries><string>1</string><string>2</string><string>3</string><string>4</string><string>5</string><string>6</string><string>7</string><string>8</string></MenuEntries><CEntries><string>0</string><string>1</string><string>2</string><string>3</string><string>4</string><string>5</string><string>6</string><string>7</string></CEntries></combo></attribs>
+<code.declaration><![CDATA[]]></code.declaration><code.krate><![CDATA[int i; for(i=0;i<BUFSIZE;i++) CvOutput[attr_channel*BUFSIZE+i]+=__SSAT(inlet_in[i],28); disp_level = inlet_in[0];]]></code.krate></obj.normal></objdefs>

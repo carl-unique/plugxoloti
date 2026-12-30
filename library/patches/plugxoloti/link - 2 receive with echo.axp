@@ -1,0 +1,20 @@
+<patch-1.0>
+   <comment type="patch/comment" x="14" y="14" text="Plays the sound of 'link - 1 send an instrument' and adds an echo."/>
+   <comment type="patch/comment" x="14" y="28" text="For another computer use link/udp send and link/udp receive instead."/>
+   <obj type="link/audio receive" name="receive" x="14" y="84"><params/><attribs><combo attributeName="channel" selection="1"/><combo attributeName="reserve" selection="auto"/></attribs></obj>
+   <obj type="ctrl/dial p" name="feedback" x="14" y="238"><params><frac32.u.map name="value" value="24.0"/></params><attribs/></obj>
+   <obj type="delay/echo fdbk" name="echoL" x="210" y="238"><params/><attribs><spinner attributeName="delaylength" value="16000"/></attribs></obj>
+   <obj type="delay/echo fdbk" name="echoR" x="210" y="336"><params/><attribs><spinner attributeName="delaylength" value="16000"/></attribs></obj>
+   <obj type="mix/mix 1" name="mixL" x="406" y="238"><params><frac32.u.map name="gain1" value="24.0"/></params><attribs/></obj>
+   <obj type="mix/mix 1" name="mixR" x="406" y="336"><params><frac32.u.map name="gain1" value="24.0"/></params><attribs/></obj>
+   <obj type="audio/out stereo" name="out" x="546" y="336"><params/><attribs/></obj>
+   <nets>
+      <net><source obj="receive" outlet="left"/><dest obj="echoL" inlet="in"/><dest obj="mixL" inlet="bus_in"/></net>
+      <net><source obj="receive" outlet="right"/><dest obj="echoR" inlet="in"/><dest obj="mixR" inlet="bus_in"/></net>
+      <net><source obj="feedback" outlet="out"/><dest obj="echoL" inlet="feedback"/><dest obj="echoR" inlet="feedback"/></net>
+      <net><source obj="echoL" outlet="out"/><dest obj="mixL" inlet="in1"/></net>
+      <net><source obj="echoR" outlet="out"/><dest obj="mixR" inlet="in1"/></net>
+      <net><source obj="mixL" outlet="out"/><dest obj="out" inlet="left"/></net>
+      <net><source obj="mixR" outlet="out"/><dest obj="out" inlet="right"/></net>
+   </nets>
+</patch-1.0>

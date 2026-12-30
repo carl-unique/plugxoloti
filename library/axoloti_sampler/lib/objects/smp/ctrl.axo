@@ -1,0 +1,634 @@
+<objdefs appVersion="1.1.0">
+   <obj.normal id="ctrl" uuid="47d2f4f7-62ec-4118-a9bf-6ffa0ff02cb3">
+      <sDescription>MPK mini controller logic - the ONLY object that knows the MPK. Decodes every pad message into
+(program, note/CC mode, bank A/B, pad) and drives smp/sampler, smp/seq and smp/storage through their APIs.
+
+PROG CHANGE pad = program (PAD BANK B = programs 9-16); the same pad again = the next page of that program.
+A program change always stops what is running (groove recorder / editor playback / player; sounding samples ring out).
+Pages are named padN-M (pad N, page M):
+ pad1-1 PLAY       sample player for live use: note and CC pads play (and mark) pads 1-16; K8 marks, K6 volume,
+                   K7 pan, K5 pitch, K3/K4 cut start/end of the marked pad, K1 sample metronome = LIVE only (not
+                   saved). SHIFT + pad = reset that pad.
+ pad2-1 SAMPLER    record + edit (saved): note pads play/mark, CC pads record (HOLD = raw, TAP = auto trim);
+                   SHIFT + note pad = remove sample from pad, SHIFT + CC pad = older take (empty pad: bring back);
+                   tap sustain = mono/stereo recording; K8 marks, K6/K7/K5 = volume/pan/pitch, K3/K4 = cut
+                   start/end; SHIFT + K5/K6/K7 = envelope attack / hold / decay; K1 = sample metronome (left =
+                   off, else its own tempo); SHIFT + K2 = browse the sample library, release SHIFT = assign.
+ pad2-2 ENVELOPE   the envelope of the marked pad's sample as a curve; K5 attack, K6 hold, K7 decay; note and CC
+                   pads play + mark (no recording on this page), K8 marks.
+ pad3-1 SMP BANK   note pads = load sample bank 1-16 (which sample is on which pad + volume / pan / pitch),
+                   CC pads = save the pads as sample bank 1-16.
+ pad3-2 GRV BANK   note pads = load groove bank 1-16 (its 16 grooves), CC pads = save as groove bank 1-16.
+ pad4-1 PERFORM    note pads = load performance 1-16 (= the sample bank + groove bank it points to + its tempo),
+                   CC pads = save as performance 1-16 (only the pointer to the two banks in use + the tempo).
+ pad4-2 P SETUP    configures the current performance: note pad = its sample bank 1-16, CC pad = its groove bank
+                   1-16 (loaded at once, the performance remembers it), K1 = its tempo.
+ pad5-1 GROOVES    groove player (live): note and CC pads switch grooves 1-16 on/off (several at once, one clock).
+                   The first starts at once; the others start / stop at THEIR launch point (per groove, saved:
+                   next beat, every 1/2/4/8/16 bars, or one round). A pad also marks its groove; K8 marks without
+                   switching. K5 = start of the marked groove (saved). SHIFT + pad = stop that groove now.
+                   K1 tempo (live only).
+ pad6-1 G-REC      saved: records pad hits as a loop (groove 1-16), quantized to the groove's grid. CC A 1 record
+                   start/stop (1 bar count-in, metronome always on), 2 listen (play/stop without recording),
+                   5 clear the groove, 8 tap tempo; note pads play + record; with SHIFT held they only play (try
+                   something out without recording it); HOLD a white key C3..C4 for 3 s = remove the hits of pad
+                   1..8 (PAD BANK B: 9..16) from the groove, to record that pad again; the keys do not go to the
+                   synth in the groove recorder / editor; K1 tempo, K2 beats per bar (2-16), K3 grid, K6 beat unit (1/4, 1/8, 1/16) - K2, K3, K6 only
+                   while the groove is empty -, K4 length (1-16 bars), K5 groove start, K8 groove 1-16.
+ pad6-2 G-EDIT     saved: step editor for the same groove, same picture. Cursor: K2 = bar, black keys C#3 D#3
+                   F#3 G#3 A#3 C#4 D#4 F#4 = page in the bar, white keys C3..C4 = step in the page (a page =
+                   8 16ths / 6 triplets). Note pad = its hit at the cursor on/off (velocity = volume) and selects
+                   that pad; for that hit: K6 volume, K7 pan, K5 pitch, K3/K4 slice start/end. SHIFT + note pad =
+                   remove that pad's hits. CC A 1 listen, 2 metronome, 5 clear the selected pad, 6 copy bar to
+                   the next, 8 tap. Keys D4 copy bar, E4 clear the selected pad in this bar, F4 clear it
+                   everywhere. K1 tempo, SHIFT + K4 length, K8 groove 1-16.
+ B8     SETTINGS   pad 8/4 = up/down, pad 5/1 = +/-, K8 = value: record threshold, monitor level, metronome
+                   volume, MIDI thru, recording default mono/stereo, output stereo/mono, master volume,
+                   count-in bars (saved in /SAMPLER/config.txt).
+SHIFT + K8 in EVERY program = master volume (samples, Line In monitor, metronome), saved.
+Button S2 on the Axoloti = PANIC: stops the groove recorder / editor playback / player and every sounding sample at
+once and sends all-notes-off (CC 123 + 120, channel 1) to DIN MIDI out. Program and saved values stay as they are;
+a sample recording in progress keeps running.
+Players (pad1-1, pad5-1): holding sustain 3 s (no pad) = reset the whole performance to the stored values.
+Outlet "mono": SETTINGS output = mono. Outlet "edit": blocks keys to DIN (groove recorder / editor, or MIDI thru off).</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets/>
+      <outlets>
+         <bool32 name="edit" description="high = keys must not go to DIN (GROOVE EDIT or MIDI thru off) - to smp/key thru block"/>
+         <bool32 name="cuemode" description="cue mode toggle (to smp/out cuemode)"/>
+         <bool32 name="mono" description="high = output mono (SETTINGS) - to smp/out mono"/>
+      </outlets>
+      <displays>
+         <int32.label name="prog" description="current program (1..16)"/>
+         <int32.label name="take" description="marked pad: active take * 100 + takes kept, -1 = none"/>
+         <int32.label name="mix" description="marked pad live values: volume * 100000 + pan * 100 + pitch + 12, -1 = none"/>
+         <int32.label name="cut" description="marked pad live cut: start * 100000 + end (both in 10 ms; end 0 = full), -1 = none"/>
+         <int32.label name="state" description="bit0 record mode (CC), bit1 stereo recording, bit2 sustain held, bit3 mono output, bits4-8 marked pad (1-16), bit9 second page of the program"/>
+      </displays>
+      <params/>
+      <attribs>
+         <objref name="sampler"/>
+         <objref name="seq"/>
+         <objref name="groove"/>
+         <objref name="storage"/>
+      </attribs>
+      <includes/>
+      <code.declaration><![CDATA[
+#define CTRL_COLD(n) __attribute__((section(".sram3.text.ctrl_" #n), noinline))
+enum { P_PLAY = 0, P_SAMPLER = 1, P_BANK = 2, P_PERF = 3, P_GROOVES = 4, P_GREC = 5, P_SETTINGS = 15 };
+/* pages (the same PROG CHANGE pad again): SAMPLER 2 = ENVELOPE, BANK 2 = groove bank, PERF 2 = setup, GREC 2 = editor */
+int npages(int prog) { return prog == P_SAMPLER || prog == P_BANK || prog == P_PERF || prog == P_GREC ? 2 : 1; }
+#define NSET 8
+
+/* MPK mini factory preset, pads on channel 10 (protocol.md 5.2 - 5.4) */
+const uint8_t noteA[8] = { 37, 36, 42, 35, 40, 38, 46, 44 };
+const uint8_t noteB[8] = { 47, 45, 43, 41, 49, 55, 51, 48 };
+const uint8_t ccA[8]   = { 20, 21, 22, 23, 24, 25, 26, 27 };
+const uint8_t ccB[8]   = { 28, 29, 30, 31, 35, 36, 37, 38 };
+
+/* ---- state (read by the display) ---- */
+volatile int32_t program;
+volatile int32_t last_bank;          /* bank of the last pad message, 0 = A, 1 = B, -1 = unknown */
+volatile bool last_cc;               /* last pad message came in CC mode */
+volatile bool shift, cue;
+bool shift_used;                     /* a pad/knob was used while sustain was held */
+uint32_t shift_at, ktick;            /* k-rate time of the sustain press */
+volatile bool reset_done;            /* players: the 3 s hold already reset everything */
+volatile uint32_t reset_at;          /* ktick of the last full reset (display message) */
+
+/* ---- knob pickup (soft takeover) ---- */
+/* Every knob function has its own Pickup; a program change (and marking another pad / groove) resets them, so
+   a knob never changes a value before it was turned THROUGH that value. prev = the previous physical position of
+   this knob (kpos[], kept per knob for all programs): a position left behind by another function or program can
+   never count as 'crossed'. */
+struct Pickup {
+   bool caught;
+   void reset(void) { caught = false; }
+   bool feed(int32_t knob, int32_t target, int32_t prev) {
+      if (!caught) {
+         int32_t d = knob - target;
+         bool crossed = prev >= 0 && ((prev - target) * d <= 0);
+         if (d >= -2 && d <= 2) crossed = true;
+         if (crossed) caught = true;
+      }
+      return caught;
+   }
+};
+int8_t kpos[8];                      /* physical position of K1..K8 (CC 13..20), -1 = not seen yet */
+int32_t kp;                          /* previous position of the knob being handled */
+Pickup pk_vol, pk_pan, pk_pitch, pk_set, pk_cs, pk_ce, pk_click, pk_bars, pk_launch, pk_beats, pk_grid, pk_unit;
+Pickup pk_ea, pk_eh, pk_ed, pk_master;          /* SAMPLER: SHIFT + K5/K6/K7 = envelope attack / hold / decay */
+Pickup pk_svol, pk_span, pk_spitch, pk_sss, pk_sse;   /* GROOVE EDIT: the hit at the cursor */
+volatile int32_t marked;             /* marked pad, -1 = none */
+volatile int32_t pop_kind;           /* overlay: 1 volume, 2 pan, 3 pitch, 4 library, 5 cut start, 6 cut end, 7 metronome, 8 groove length, 9 groove start,
+                                        10 groove beats per bar, 11 groove grid, 12 groove meter locked (has hits),
+                                        GROOVE EDIT hit: 13 volume, 14 pan, 15 pitch, 16 slice start, 17 slice end, 18 hit is off,
+                                        SAMPLER envelope: 19 attack, 20 hold, 21 decay; 22 master volume (all programs); 23 groove beat unit */
+volatile uint32_t pop_at;            /* ktick of the last overlay knob move */
+volatile int32_t pop_knob;           /* physical position of that knob */
+volatile bool pop_caught;            /* knob has picked up the value */
+volatile bool browsing;              /* SAMPLER: SHIFT + K2 browses the library */
+volatile int32_t browse_idx;         /* 0 = empty, i = lib_name[i - 1] */
+volatile int32_t set_cur;            /* SETTINGS cursor */
+volatile uint32_t panic_at;          /* ktick of the last panic (display message), 0 = none yet */
+bool s2_was;
+/* GROOVE REC: holding a white key C3..C4 for 3 s removes the hits of pad 1..8 (PAD BANK B: 9..16) from the groove */
+volatile int32_t hold_pad;           /* pad whose hits are about to be removed, -1 = none */
+volatile uint32_t hold_at;           /* ktick of that key press */
+int32_t hold_note;
+volatile int32_t cleared_pad;        /* display: pad removed last */
+volatile uint32_t cleared_at;        /* its ktick, 0 = none yet */
+int white_key(int note) {            /* white keys C3..C4 (MPK octave on 0) -> 0..7, else -1 */
+   static const int8_t wk[13] = { 0,-1,1,-1,2,3,-1,4,-1,5,-1,6,7 };
+   int r = note - 48;
+   return r >= 0 && r <= 12 ? wk[r] : -1;
+}
+volatile int32_t page;               /* page of the program, 0-based (PROG CHANGE + the same pad again = next page) */
+bool gedit(void) { return program == P_GREC && page == 1; }          /* GROOVE EDIT = second page of the recorder */
+volatile int32_t gmark;              /* GROOVES: marked groove (K4 sets its start) */
+
+int knob_pitch(int32_t v) { int p = (int)((v * 24 + 63) / 127) - 12; return p < -12 ? -12 : p > 12 ? 12 : p; }
+int32_t pitch_knob(int p) { return (p + 12) * 127 / 24; }
+bool player(void) { return program == P_PLAY || program == P_GROOVES; }
+/* GROOVE EDIT: another hit is selected -> its knobs have to pick up again */
+void cell_changed(void) { pk_svol.reset(); pk_span.reset(); pk_spitch.reset(); pk_sss.reset(); pk_sse.reset(); if (pop_kind >= 13) pop_kind = 0; }
+/* steps per editor page: 2 beats if that is at most 8 steps (white keys), else 1 beat, else 6 */
+int epage(void) { int sb = attr_groove.sbeat(attr_groove.sel); return sb * 2 <= 8 ? sb * 2 : sb <= 8 ? sb : 6; }
+void env_reset(void) { pk_ea.reset(); pk_eh.reset(); pk_ed.reset(); }
+void mark(int p) { if (p != marked) { marked = p; pk_vol.reset(); pk_pan.reset(); pk_pitch.reset(); pk_cs.reset(); pk_ce.reset(); env_reset(); pop_kind = 0; } }
+
+/* ---- MIDI events: handler -> queue -> k-rate (all API calls happen in the audio thread) ---- */
+#define QN 32
+enum { EV_PADNOTE = 1, EV_PADCC, EV_PC, EV_KEY, EV_KNOB, EV_KEYUP };
+volatile uint8_t q_t[QN], q_a[QN], q_b[QN];
+volatile uint32_t q_wr, q_rd;
+void push(uint8_t t, uint8_t a, uint8_t b) {
+   if (q_wr - q_rd >= QN) return;
+   uint32_t i = q_wr % QN;
+   q_t[i] = t; q_a[i] = a; q_b[i] = b;
+   q_wr++;
+}
+/* pad number 0..15 (bank A = 0..7, bank B = 8..15) from a note or CC number, -1 = not a pad */
+int pad_of(const uint8_t *a, const uint8_t *b, uint8_t n) {
+   for (int i = 0; i < 8; i++) { if (a[i] == n) return i; if (b[i] == n) return 8 + i; }
+   return -1;
+}
+
+const char *program_name(void) {
+   switch (program) {
+      case P_PLAY:     return "PLAY";
+      case P_SAMPLER:  return page ? "ENVELOPE" : "SAMPLER";
+      case P_BANK:     return page ? "GRV BANK" : "SMP BANK";
+      case P_PERF:     return page ? "P SETUP" : "PERFORM";
+      case P_GREC:     return page ? "G-EDIT" : "G-REC";
+      case P_GROOVES:  return "GROOVES";
+      case P_SETTINGS: return "SETTINGS";
+      default:         return "PROGRAM";
+   }
+}
+/* groove length knob: 5 positions = 1, 2, 4, 8, 16 bars */
+int bars_index(int b) { int i = 0; while (i < 4 && (1 << i) < b) i++; return i; }
+/* grid knob: the grids (steps per quarter note) that fit the beat unit; returns how many, v[] = them */
+int grid_list(int un, int8_t *v) {
+   static const int8_t all[6] = { 2, 3, 4, 6, 8, 12 };
+   int n = 0;
+   for (int i = 0; i < 6; i++) if ((all[i] * 4) % un == 0) v[n++] = all[i];
+   return n;
+}
+int grid_knob(int un, int gr) { int8_t v[6]; int n = grid_list(un, v), i = 0; while (i < n - 1 && v[i] != gr) i++; return i * 128 / n + 64 / n; }   /* knob position of grid gr */
+int unit_index(int un) { return un == 8 ? 1 : un == 16 ? 2 : 0; }
+/* S2: everything silent, now */
+CTRL_COLD(panic) void panic(void) {
+   attr_groove.stop_all();
+   attr_sampler.stop_all();
+   MidiSend3(MIDI_DEVICE_DIN, 1, MIDI_CONTROL_CHANGE, 123, 0);        /* all notes off (keys -> synth, channel 1) */
+   MidiSend3(MIDI_DEVICE_DIN, 1, MIDI_CONTROL_CHANGE, 120, 0);        /* all sound off */
+   panic_at = ktick ? ktick : 1;
+}
+CTRL_COLD(set_program) void set_program(int a) {
+   program = a;
+   hold_pad = -1;
+   pk_bars.reset(); pk_launch.reset(); pk_beats.reset(); pk_grid.reset(); pk_unit.reset(); env_reset(); pk_master.reset();
+   attr_seq.knobs_reset();
+   pk_vol.reset(); pk_pan.reset(); pk_pitch.reset(); pk_set.reset();
+   pk_cs.reset(); pk_ce.reset(); pk_click.reset();   /* PLAY (live) and SAMPLER (stored) values differ */
+   browsing = false; pop_kind = 0;
+   attr_seq.live_mode = program == P_GROOVES;                        /* player: tempo live only */
+   cell_changed();
+}
+
+/* ---- SETTINGS: 0 record threshold (dB), 1 monitor %, 2 metronome volume, 3 MIDI thru,
+        4 recording default (0 mono / 1 stereo), 5 output (0 stereo / 1 mono), 6 master volume 0..127,
+        7 count-in before a groove recording (0, 1, 2 = 1, 2, 4 bars) ---- */
+int set_get(int i) {
+   switch (i) {
+      case 0: return attr_sampler.cfg_thresh_db;
+      case 1: return attr_sampler.cfg_monitor;
+      case 2: return attr_seq.cfg_clickvol;
+      case 3: return attr_sampler.cfg_thru;
+      case 4: return attr_sampler.cfg_recstereo;
+      case 6: return attr_sampler.cfg_master;
+      case 7: return attr_groove.cfg_countbars >= 4 ? 2 : attr_groove.cfg_countbars >= 2 ? 1 : 0;
+      default: return attr_sampler.cfg_outmono;
+   }
+}
+void set_range(int i, int *lo, int *hi) {
+   switch (i) {
+      case 0: *lo = -60; *hi = -20; break;
+      case 1: *lo = 0; *hi = 100; break;
+      case 2: *lo = 0; *hi = 64; break;
+      case 6: *lo = 0; *hi = 127; break;
+      case 7: *lo = 0; *hi = 2; break;
+      default: *lo = 0; *hi = 1; break;
+   }
+}
+CTRL_COLD(set_put) void set_put(int i, int v) {
+   int lo, hi; set_range(i, &lo, &hi);
+   v = v < lo ? lo : v > hi ? hi : v;
+   if (v == set_get(i)) return;
+   switch (i) {
+      case 0: attr_sampler.cfg_thresh_db = v; break;
+      case 1: attr_sampler.cfg_monitor = v; break;
+      case 2: attr_seq.cfg_clickvol = v; break;
+      case 3: attr_sampler.cfg_thru = v; break;
+      case 4: attr_sampler.cfg_recstereo = v; attr_sampler.rec_stereo = v; break;   /* applies right away */
+      case 6: attr_sampler.cfg_master = v; break;
+      case 7: attr_groove.cfg_countbars = 1 << v; break;
+      default: attr_sampler.cfg_outmono = v; break;
+   }
+   attr_sampler.cfg_apply();
+   attr_sampler.cfg_changes++;
+}
+int32_t set_knob(int i) { int lo, hi; set_range(i, &lo, &hi); return (set_get(i) - lo) * 127 / (hi - lo); }
+
+CTRL_COLD(on_pad_note) void on_pad_note(int p, int v) {          /* note mode, pad pressed */
+   last_bank = p >> 3; last_cc = false;
+   if (shift) shift_used = true;
+   switch (program) {
+      case P_PLAY:
+         if (shift) attr_sampler.reset_live(p);                      /* SHIFT + pad = back to the stored values */
+         else { attr_sampler.trigger(p, v); mark(p); }
+         break;
+      case P_SAMPLER:
+         if (page) { attr_sampler.trigger(p, v); mark(p); }             /* ENVELOPE page: play + mark only */
+         else if (shift) { attr_sampler.clear(p); attr_storage.deleted(p); }   /* remove the sample from the pad */
+         else { attr_sampler.trigger(p, v); mark(p); }
+         break;
+      case P_BANK: attr_storage.load(page ? 2 : 0, p); break;         /* load sample bank / groove bank 1..16 */
+      case P_PERF:
+         if (page) attr_storage.perf_bank(0, p);                      /* setup page: this performance's sample bank */
+         else attr_storage.load(1, p);                                /* load performance 1..16 */
+         break;
+      case P_GROOVES: groove_pad(p); break;
+      case P_GREC:
+         if (!page) { attr_sampler.trigger(p, v); if (!shift) attr_groove.hit(p, v); }   /* recorder: play + record; SHIFT held = play only (try out) */
+         else if (shift) attr_groove.clear_pad(attr_groove.sel, p);   /* editor: SHIFT + pad = remove that pad's hits */
+         else if (attr_groove.edit_pad(p, v)) attr_sampler.trigger(p, v);         /* editor: its hit at the cursor on/off */
+         if (page) cell_changed();
+         break;
+      case P_SETTINGS: settings_pad(p); break;
+   }
+}
+/* K5 (recorder and player): launch point of groove g, 7 positions */
+CTRL_COLD(launch_knob) void launch_knob(int g, int b) {
+   if (pk_launch.feed(b, attr_groove.launch[g] * 128 / 7 + 9, kp)) attr_groove.set_launch(g, b * 7 / 128);
+   pop_kind = 9; pop_at = ktick; pop_knob = b; pop_caught = pk_launch.caught;
+}
+CTRL_COLD(groove_pad) void groove_pad(int p) {
+   if (p != gmark) { gmark = p; pk_launch.reset(); pop_kind = 0; }
+   if (shift) attr_groove.off_now(p); else attr_groove.toggle(p);
+}
+CTRL_COLD(settings_pad) void settings_pad(int p) {
+   switch (p & 7) {
+      case 7: set_cur = (set_cur + NSET - 1) % NSET; pk_set.reset(); break;   /* pad 8: up */
+      case 3: set_cur = (set_cur + 1) % NSET; pk_set.reset(); break;          /* pad 4: down */
+      case 4: set_put(set_cur, set_get(set_cur) + 1); pk_set.reset(); break;  /* pad 5: + */
+      case 0: set_put(set_cur, set_get(set_cur) - 1); pk_set.reset(); break;  /* pad 1: - */
+   }
+}
+CTRL_COLD(on_pad_cc) void on_pad_cc(int p, int v) {            /* CC mode: v > 0 press, v == 0 release */
+   last_bank = p >> 3; last_cc = true;
+   if (shift) shift_used = true;
+   switch (program) {
+      case P_PLAY:
+         if (v > 0) { if (shift) attr_sampler.reset_live(p); else { attr_sampler.trigger(p, v); mark(p); } }
+         break;
+      case P_SAMPLER:
+         if (page) { if (v > 0) { attr_sampler.trigger(p, v); mark(p); } }   /* ENVELOPE page: no recording */
+         else if (shift) { if (v > 0) attr_storage.undo(p); }           /* SHIFT + CC pad = older take / bring back */
+         else if (v > 0) attr_sampler.rec_start(p); else attr_sampler.rec_stop(p);
+         break;
+      case P_BANK: if (v > 0) attr_storage.save_as(page ? 2 : 0, p); break;   /* save as sample bank / groove bank 1..16 */
+      case P_PERF:
+         if (v == 0) break;
+         if (page) attr_storage.perf_bank(2, p);                      /* setup page: this performance's groove bank */
+         else attr_storage.save_as(1, p);                             /* save as performance 1..16 */
+         break;
+      case P_GROOVES: if (v > 0) groove_pad(p); break;
+      case P_GREC:
+         if (v == 0) break;
+         if (page) {                                                  /* editor */
+            switch (p) {
+               case 0: attr_groove.play_toggle(); break;              /* listen */
+               case 1: attr_seq.toggle_metro(); break;
+               case 4: attr_groove.clear_pad(attr_groove.sel, attr_groove.epad); cell_changed(); break;
+               case 5: attr_groove.copy_bar(); cell_changed(); break;
+               case 7: attr_seq.tap(); break;
+            }
+            break;
+         }
+         switch (p) {
+            case 0: attr_groove.rec_toggle(); break;                  /* count-in, then record (again = stop) */
+            case 1: attr_groove.play_toggle(); break;                 /* listen */
+            case 4: attr_groove.clear(attr_groove.sel); break;
+            case 7: attr_seq.tap(); break;
+         }
+         break;
+      case P_SETTINGS: if (v > 0) settings_pad(p); break;
+   }
+}
+/* GROOVE EDIT: K3/K4 slice start/end, K5 pitch, K6 volume, K7 pan of the selected pad's hit at the cursor */
+CTRL_COLD(step_knob) void step_knob(int a, int b) {
+   int g = attr_groove.sel, st = attr_groove.cur, pd = attr_groove.epad;
+   int v = attr_groove.cell(g, st)[pd] & 0x7F;
+   pop_at = ktick; pop_knob = b;
+   if (!v) { pop_kind = 18; pop_caught = true; return; }              /* no hit there: nothing to adjust */
+   if (a == 18) {
+      if (pk_svol.feed(b, v, kp)) attr_groove.put(g, st, pd, b < 1 ? 1 : b);
+      pop_kind = 13; pop_caught = pk_svol.caught;
+      return;
+   }
+   int pt, pn, ss, se;
+   attr_groove.get_par(g, st, pd, &pt, &pn, &ss, &se);
+   bool ok;
+   if (a == 19) { ok = pk_span.feed(b, pn == 0xFF ? attr_sampler.pan_k[pd] : pn, kp); if (ok) pn = b; pop_kind = 14; }
+   else if (a == 17) { ok = pk_spitch.feed(b, pitch_knob(pt), kp); if (ok) pt = knob_pitch(b); pop_kind = 15; }
+   else {                                                             /* slice, 0..127 of the sample; unset = the pad's cut */
+      bool isst = a == 15;
+      int n = attr_sampler.len[pd];
+      int x = ss != 0xFF ? ss : n > 0 ? (int)((int64_t)attr_sampler.play_start(pd) * 127 / n) : 0;
+      int y = se != 0xFF ? se : n > 0 ? (int)((int64_t)attr_sampler.play_end(pd) * 127 / n) : 127;
+      ok = (isst ? pk_sss : pk_sse).feed(b, isst ? x : y, kp);
+      if (ok) {
+         if (isst) { x = b < y - 1 ? b : y - 1; if (x < 0) x = 0; } else { y = b > x + 1 ? b : x + 1; if (y > 127) y = 127; }
+         ss = x; se = y;
+      }
+      pop_kind = isst ? 16 : 17;
+   }
+   pop_caught = ok;
+   if (ok && attr_groove.set_par(g, st, pd, pt, pn, ss, se)) attr_groove.mark(g);
+}
+/* GROOVE EDIT keys (octave on 0): black = page in the bar, white = step in the page, D4 / E4 / F4 = functions */
+CTRL_COLD(edit_key) void edit_key(int note) {
+   static const int8_t white[24] = { 0,-1,1,-1,2,3,-1,4,-1,5,-1,6, 7,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1 };
+   static const int8_t black[24] = {-1,0,-1,1,-1,-1,2,-1,3,-1,4,-1,-1,5,-1,6,-1,-1,7,-1,-1,-1,-1,-1 };
+   int r = note - 48;                                                /* lowest MPK key with octave 0 (C3) */
+   if (r < 0 || r >= 24) return;                                     /* octave not on 0: ignore */
+   int g = attr_groove.sel, n = attr_groove.spb(g), ps = epage(), cur = attr_groove.cur;
+   int bar0 = (cur / n) * n, inbar = cur - bar0;
+   if (white[r] >= 0) { int st = (inbar / ps) * ps + white[r]; if (white[r] < ps && st < n) attr_groove.cur = bar0 + st; }
+   else if (black[r] >= 0) {
+      int st = black[r] * ps;
+      if (st < n) { if (st + inbar % ps < n) st += inbar % ps; attr_groove.cur = bar0 + st; }
+   }
+   else if (r == 14) attr_groove.copy_bar();                                           /* D4 */
+   else if (r == 16) attr_groove.clear_range(g, attr_groove.epad, bar0, n);            /* E4 */
+   else if (r == 17) attr_groove.clear_pad(g, attr_groove.epad);                       /* F4 */
+   cell_changed();
+}
+/* K5 / K6 / K7 (ENVELOPE; SAMPLER with SHIFT): attack / hold / decay of the marked pad's sample */
+CTRL_COLD(env_knob) void env_knob(int a, int b) {
+   int m = marked, ea = attr_sampler.env_a[m], eh = attr_sampler.env_h[m], ed = attr_sampler.env_d[m];
+   Pickup &pke = a == 17 ? pk_ea : a == 18 ? pk_eh : pk_ed;
+   if (pke.feed(b, a == 17 ? ea : a == 18 ? eh : ed, kp)) {
+      if (a == 17) ea = b; else if (a == 18) eh = b; else ed = b;
+      attr_sampler.set_env(m, ea, eh, ed);
+   }
+   pop_kind = a == 17 ? 19 : a == 18 ? 20 : 21; pop_at = ktick; pop_knob = b; pop_caught = pke.caught;
+}
+CTRL_COLD(on_knob) void on_knob(int a, int b) {
+   if (a < 13 || a > 20) return;                                     /* K1..K8 only */
+   kp = kpos[a - 13]; kpos[a - 13] = (int8_t)b;                      /* previous position of this knob */
+   attr_seq.kprev = kp;
+   if (a == 20 && shift) {                                           /* SHIFT + K8 in every program: master volume (saved) */
+      shift_used = true;
+      if (pk_master.feed(b, attr_sampler.cfg_master, kp)) set_put(6, b);
+      pop_kind = 22; pop_at = ktick; pop_knob = b; pop_caught = pk_master.caught;
+      return;
+   }
+   if (shift) shift_used = true;                                     /* a knob with sustain held: no tap, no reset */
+   if (gedit()) {
+      int g = attr_groove.sel;
+      if (a == 13) attr_seq.knob(13, b);                              /* K1: tempo */
+      else if (a == 14) {                                             /* K2: cursor bar */
+         int n = attr_groove.spb(g);
+         attr_groove.cur = (b * attr_groove.bars[g] / 128) * n + attr_groove.cur % n;
+         cell_changed();
+      }
+      else if (a == 16 && shift) {                                    /* SHIFT + K4: length in bars */
+         shift_used = true;
+         if (pk_bars.feed(b, bars_index(attr_groove.bars[g]) * 128 / 5 + 12, kp)) attr_groove.set_bars(g, 1 << (b * 5 / 128));
+         pop_kind = 8; pop_at = ktick; pop_knob = b; pop_caught = pk_bars.caught;
+      }
+      else if (a == 20) { attr_groove.select(b * 16 / 128); pk_bars.reset(); cell_changed(); }   /* K8: groove 1..16 */
+      else if (a >= 15 && a <= 19) step_knob(a, b);                   /* the hit at the cursor */
+      return;
+   }
+   if (program == P_GROOVES) {
+      if (a == 13) attr_seq.knob(13, b);                              /* K1: tempo */
+      else if (a == 17) launch_knob(gmark, b);                        /* K5: start of the marked groove (saved) */
+      else if (a == 20 && b * 16 / 128 != gmark) { gmark = b * 16 / 128; pk_launch.reset(); pop_kind = 0; }   /* K8: mark */
+      return;
+   }
+   if (program == P_GREC) {
+      if (a == 13) attr_seq.knob(13, b);                              /* K1: tempo (the groovebox's, saved) */
+      else if (a == 14 || a == 15 || a == 18) {                       /* K2: beats per bar, K3: grid, K6: beat unit (empty groove only) */
+         int g = attr_groove.sel, bt = attr_groove.beats[g], gr = attr_groove.grid[g], un = attr_groove.unit[g];
+         Pickup &pk = a == 14 ? pk_beats : a == 15 ? pk_grid : pk_unit;
+         bool ok = true;
+         if (a == 14) { if (pk.feed(b, (bt - 2) * 128 / 15 + 4, kp)) ok = attr_groove.set_meter(g, 2 + b * 15 / 128, gr, un); }
+         else if (a == 15) {
+            int8_t v[6]; int n = grid_list(un, v);
+            if (pk.feed(b, grid_knob(un, gr), kp)) ok = attr_groove.set_meter(g, bt, v[b * n / 128], un);
+         } else if (pk.feed(b, unit_index(un) * 128 / 3 + 21, kp)) {
+            int nu = 4 << (b * 3 / 128);
+            ok = attr_groove.set_meter(g, bt, (gr * 4) % nu == 0 ? gr : 4, nu);   /* a grid that does not fit the new unit -> 16ths */
+            pk_grid.reset();
+         }
+         pop_kind = ok ? (a == 14 ? 10 : a == 15 ? 11 : 23) : 12; pop_at = ktick; pop_knob = b; pop_caught = pk.caught;
+      }
+      else if (a == 17) launch_knob(attr_groove.sel, b);              /* K5: groove start */
+      else if (a == 16) {                                             /* K4: length in bars */
+         int g = attr_groove.sel;
+         if (pk_bars.feed(b, bars_index(attr_groove.bars[g]) * 128 / 5 + 12, kp)) attr_groove.set_bars(g, 1 << (b * 5 / 128));
+         pop_kind = 8; pop_at = ktick; pop_knob = b; pop_caught = pk_bars.caught;
+      }
+      else if (a == 20) { attr_groove.select(b * 16 / 128); pk_bars.reset(); pk_launch.reset(); pk_beats.reset(); pk_grid.reset(); pk_unit.reset(); pop_kind = 0; }   /* K8: groove 1..16 */
+      return;
+   }
+   if (program == P_PERF) {                                          /* setup page: K1 = the performance's tempo */
+      if (page && a == 13) attr_seq.knob(13, b);                      /* (a stored tempo change is saved with the performance) */
+      return;
+   }
+   if (program == P_SAMPLER && page) {                               /* ENVELOPE subpage */
+      if (a == 20) mark(b * 16 / 128);                                /* K8: mark pad 1..16 */
+      else if ((a == 17 || a == 18 || a == 19) && marked >= 0) env_knob(a, b);
+      return;
+   }
+   if (program == P_SETTINGS) {
+      if (a == 20 && pk_set.feed(b, set_knob(set_cur), kp)) { int lo, hi; set_range(set_cur, &lo, &hi); set_put(set_cur, lo + (b * (hi - lo) + 63) / 127); }
+      return;
+   }
+   if (program != P_PLAY && program != P_SAMPLER) return;
+   bool live = program == P_PLAY;
+   if (a == 13) {                                                    /* K1: sample metronome (own tempo) */
+      bool on = attr_sampler.lmet_on;
+      int bpm = attr_sampler.lmet_bpm;
+      int32_t target = on ? 4 + (bpm - 60) * 123 / 127 : 0;
+      if (pk_click.feed(b, target, kp)) {
+         on = b >= 4;
+         if (on) bpm = 60 + (b - 4) * 127 / 123;
+         if (live) attr_sampler.set_metro_live(on, bpm); else attr_sampler.set_metro(on, bpm);
+      }
+      pop_kind = 7; pop_at = ktick; pop_knob = b; pop_caught = pk_click.caught;
+      return;
+   }
+   if ((a == 15 || a == 16) && marked >= 0) {                        /* K3 cut start, K4 cut end */
+      int m = marked;
+      int32_t n = attr_sampler.len[m];
+      pop_kind = a == 15 ? 5 : 6; pop_at = ktick; pop_knob = b;
+      if (n <= 0) { pop_caught = true; return; }
+      int32_t st = live ? attr_sampler.lcut_s[m] : attr_sampler.cut_s[m];
+      int32_t en = live ? attr_sampler.lcut_e[m] : attr_sampler.cut_e[m];
+      if (en <= 0 || en > n) en = n;
+      Pickup &pkc = a == 15 ? pk_cs : pk_ce;
+      int32_t target = (int32_t)((int64_t)(a == 15 ? st : en) * 127 / n);
+      if (pkc.feed(b, target, kp)) {
+         int32_t f = (int32_t)((int64_t)b * n / 127), minlen = 480;     /* at least 10 ms between the cuts */
+         if (a == 15) { st = f; if (st > en - minlen) st = en - minlen; if (st < 0) st = 0; }
+         else { en = f; if (en < st + minlen) en = st + minlen; if (en > n) en = n; }
+         int32_t es = en >= n ? 0 : en;                               /* 0 = up to the end */
+         if (live) attr_sampler.set_cut_live(m, st, es); else attr_sampler.set_cut(m, st, es);
+      }
+      pop_caught = pkc.caught;
+      return;
+   }
+   if (a == 14 && program == P_SAMPLER && shift && marked >= 0) {    /* SHIFT + K2: browse the library */
+      if (!browsing) { browsing = true; attr_storage.scan_library(); }
+      shift_used = true;
+      browse_idx = b * (attr_storage.lib_count + 1) / 128;
+      pop_kind = 4; pop_at = ktick;
+      return;
+   }
+   if (a == 20) { mark(b * 16 / 128); return; }                      /* K8: mark pad 1..16 */
+   if ((a != 17 && a != 18 && a != 19) || marked < 0) return;        /* K5 pitch, K6 volume, K7 pan */
+   if (program == P_SAMPLER && shift) { shift_used = true; env_knob(a, b); return; }   /* SHIFT + K5 / K6 / K7: envelope */
+   int m = marked;
+   int vk = live ? attr_sampler.lvol_k[m] : attr_sampler.vol_k[m];
+   int pk = live ? attr_sampler.lpan_k[m] : attr_sampler.pan_k[m];
+   int pt = live ? attr_sampler.lpitch_k[m] : attr_sampler.pitch_k[m];
+   Pickup &pkp = a == 18 ? pk_vol : a == 19 ? pk_pan : pk_pitch;
+   int32_t target = a == 18 ? vk : a == 19 ? pk : pitch_knob(pt);
+   if (pkp.feed(b, target, kp)) {
+      if (a == 18) vk = b; else if (a == 19) pk = b; else pt = knob_pitch(b);
+      if (live) attr_sampler.set_live(m, vk, pk, pt); else attr_sampler.set_pad(m, vk, pk, pt);
+   }
+   pop_kind = a == 18 ? 1 : a == 19 ? 2 : 3; pop_at = ktick; pop_knob = b; pop_caught = pkp.caught;
+}
+CTRL_COLD(on_sustain) void on_sustain(bool down) {
+   if (down && !shift) { shift_used = false; shift_at = ktick; reset_done = false; }
+   if (!down && shift) {
+      if (browsing) { attr_storage.assign(marked, browse_idx); browsing = false; pop_kind = 0; }   /* release = assign */
+      else if (!shift_used && ktick - shift_at < 3000 && program == P_SAMPLER && !page) {   /* tap: mono / stereo */
+         last_cc = true;                                             /* the MPK's CC button sends nothing */
+         attr_sampler.toggle_stereo();
+      }
+   }
+   shift = down;
+}
+]]></code.declaration>
+      <code.init><![CDATA[
+last_bank = -1; last_cc = false; shift = false; cue = false;
+shift_used = false; shift_at = 0; ktick = 0; reset_done = false; reset_at = 0;
+panic_at = 0; s2_was = true;         /* a button held at start does not count */
+hold_pad = -1; hold_at = 0; hold_note = 0; cleared_pad = 0; cleared_at = 0;
+page = 0; gmark = 0; marked = -1; pop_kind = 0; pop_at = 0; pop_knob = 0; pop_caught = false; browsing = false; browse_idx = 0; set_cur = 0;
+for (int i = 0; i < 8; i++) kpos[i] = -1;
+kp = -1;
+program = P_PLAY;
+
+q_wr = q_rd = 0;
+set_program(P_PLAY);
+]]></code.init>
+      <code.krate><![CDATA[
+while (q_rd != q_wr) {
+   uint32_t i = q_rd % QN;
+   uint8_t t = q_t[i], a = q_a[i], b = q_b[i];
+   q_rd++;
+   switch (t) {
+      case EV_PC:                                                   /* a program change stops everything that runs */
+         if (a < 16) {
+            attr_groove.stop_all();
+            if (a == program && npages(a) > 1) {                      /* the same pad again: next page */
+               if (attr_sampler.rec_slot < 0) page = (page + 1) % npages(a);
+               int pg = page; set_program(a); page = pg;                /* (all knobs pick up again) */
+            }   /* A2 again: subpage */
+            else { page = 0; set_program(a); }
+         }
+         break;
+      case EV_PADNOTE: { int p = pad_of(noteA, noteB, a); if (p >= 0) on_pad_note(p, b); } break;
+      case EV_PADCC:   { int p = pad_of(ccA, ccB, a);     if (p >= 0) on_pad_cc(p, b); } break;
+      case EV_KEY:
+         if (gedit()) edit_key(a);
+         else if (program == P_GREC && white_key(a) >= 0) {           /* recorder: hold 3 s = remove that pad's hits */
+            hold_pad = white_key(a) + (last_bank == 1 ? 8 : 0); hold_note = a; hold_at = ktick;
+         }
+         break;
+      case EV_KEYUP:   if (hold_pad >= 0 && a == hold_note) hold_pad = -1; break;   /* released earlier: nothing happens */
+      case EV_KNOB:    if (a == 64) on_sustain(b >= 64); else on_knob(a, b); break;
+   }
+}
+/* players: holding sustain 3 s (no pad) resets the whole performance to the stored values */
+if (player() && shift && !shift_used && !reset_done && ktick - shift_at >= 3 * 3000) {
+   attr_sampler.reset_all_live();
+   attr_seq.reset_live();
+   pk_vol.reset(); pk_pan.reset(); pk_pitch.reset();
+   reset_done = true; reset_at = ktick;
+}
+{                                                             /* S2 on the Axoloti (pressed = high) = PANIC */
+   bool s2 = palReadPad(SW2_PORT, SW2_PIN);
+   if (s2 && !s2_was && (panic_at == 0 || ktick - panic_at > 600)) panic();   /* 0.2 s lock-out = debounce */
+   s2_was = s2;
+}
+if (hold_pad >= 0 && ktick - hold_at >= 3 * 3000) {             /* key held 3 s: remove that pad's hits from the groove */
+   attr_groove.clear_pad(attr_groove.sel, hold_pad);
+   cleared_pad = hold_pad; cleared_at = ktick ? ktick : 1; hold_pad = -1;
+}
+outlet_edit = program == P_GREC || !attr_sampler.cfg_thru;   /* groove recorder + editor: the keys are controls, not notes for the synth */   /* keys -> step cursor / MIDI thru off */
+attr_seq.rec_click = (program == P_PLAY || program == P_SAMPLER) && attr_sampler.lmet_on;   /* sample metronome */
+attr_seq.click_bpm = attr_sampler.lmet_bpm;
+outlet_cuemode = false;                                       /* no cue mode: metronome on all outputs */
+outlet_mono = attr_sampler.cfg_outmono;                        /* SETTINGS: output stereo / mono */
+ktick++;
+disp_prog = program + 1;
+disp_take = marked >= 0 && attr_storage.take_now[marked] >= 0 ? attr_storage.take_now[marked] * 100 + attr_storage.take_cnt[marked] : -1;
+disp_mix = marked >= 0 ? attr_sampler.lvol_k[marked] * 100000 + attr_sampler.lpan_k[marked] * 100 + attr_sampler.lpitch_k[marked] + 12 : -1;
+disp_cut = marked >= 0 ? (attr_sampler.lcut_s[marked] / 480) * 100000 + attr_sampler.lcut_e[marked] / 480 : -1;
+disp_state = (marked >= 0 ? (marked + 1) << 4 : 0) | (last_cc ? 1 : 0) | (attr_sampler.rec_stereo ? 2 : 0) | (shift ? 4 : 0) | (outlet_mono ? 8 : 0) | (page ? 512 : 0);
+]]></code.krate>
+      <code.midihandler><![CDATA[
+if (dev != MIDI_DEVICE_USB_HOST && dev != MIDI_DEVICE_INTERNAL) return;   /* MPK, or injected over USB (tools/axo.py midi) */
+uint8_t ch = status & 0x0F, type = status & 0xF0;
+if (ch == 9) {                                       /* pads */
+   if (type == MIDI_PROGRAM_CHANGE) push(EV_PC, data1, 0);
+   else if (type == MIDI_NOTE_ON && data2 > 0) push(EV_PADNOTE, data1, data2);
+   else if (type == MIDI_CONTROL_CHANGE) push(EV_PADCC, data1, data2);
+} else if (ch == 0) {                                /* keys, knobs, sustain */
+   if (type == MIDI_NOTE_ON && data2 > 0) push(EV_KEY, data1, data2);
+   else if (type == MIDI_NOTE_OFF || type == MIDI_NOTE_ON) push(EV_KEYUP, data1, 0);
+   else if (type == MIDI_CONTROL_CHANGE) push(EV_KNOB, data1, data2);
+}
+]]></code.midihandler>
+   </obj.normal>
+</objdefs>

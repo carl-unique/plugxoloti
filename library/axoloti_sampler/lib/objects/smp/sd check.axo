@@ -1,0 +1,123 @@
+<objdefs appVersion="1.1.0">
+   <obj.normal id="sd check" uuid="38fe4d1c-ef8f-4a14-9004-129cb2e5ebb2">
+      <sDescription>Checks the SD card at patch start (in a background thread, never in the audio thread):
+- readable FAT card: shows type + free space, creates /SAMPLER if missing
+- no card: checks again every 2 s (insert it later)
+- card present but NOT readable (no FAT filesystem, e.g. exFAT): offers formatting.
+  HOLD button S2 for 3 s = format (FAT, whole card, ALL DATA LOST), release earlier = cancel,
+  short press = ignore. A readable card is never offered for formatting.
+S1 is not used (it is also BOOT0 / the bootloader button).
+State for the display: state, freemb, fstype, hold, show (see declaration).</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets/>
+      <outlets>
+         <bool32 name="ready" description="high while a readable card is mounted"/>
+      </outlets>
+      <displays>
+         <int32.label name="sdstate" description="0 checking, 1 ok, 2 no card, 3 unreadable, 4 confirm, 5 formatting, 6 format ok, 7 format failed"/>
+         <int32.label name="freemb" description="free space in MB"/>
+      </displays>
+      <params/>
+      <attribs/>
+      <includes/>
+      <code.declaration><![CDATA[
+enum { SD_CHECKING = 0, SD_OK, SD_NOCARD, SD_UNREADABLE, SD_CONFIRM, SD_FORMATTING, SD_FORMATOK, SD_FORMATFAIL };
+#define HOLD_TO_FORMAT (3 * 3000)        /* k-rate cycles = 3 s */
+
+/* ---- state (read by the display) ---- */
+volatile int32_t state;
+volatile int32_t freemb, fstype, err;
+volatile int32_t hold;                    /* how long S2 is held in k-rate cycles (for the countdown) */
+volatile bool show;                       /* the display should show the SD screen */
+volatile bool dismissed;
+
+volatile bool req_format;
+uint32_t kcount, splash_end;
+bool s2_prev;
+
+/* ---- worker thread: all SD access happens here ---- */
+void check(void) {
+   sdcard_attemptMountIfUnmounted();
+   if (!fs_ready) { state = SD_NOCARD; return; }
+   DWORD clusters; FATFS *fs;
+   FRESULT r = f_getfree("/", &clusters, &fs);
+   err = r;
+   if (r == FR_OK) {
+      fstype = fs->fs_type;
+      freemb = (int32_t)((uint64_t)clusters * fs->csize * 512 / (1024 * 1024));
+      f_mkdir("/SAMPLER");                /* FR_EXIST is fine */
+      state = SD_OK;
+   } else if (r == FR_NOT_READY || r == FR_DISK_ERR) {
+      state = SD_NOCARD;
+   } else {
+      state = SD_UNREADABLE;              /* e.g. FR_NO_FILESYSTEM: exFAT or unformatted */
+   }
+}
+msg_t worker(void) {
+   check();
+   uint32_t t = 0;
+   while (!chThdShouldTerminate()) {
+      if (req_format) {
+         req_format = false;
+         FRESULT r = f_mkfs("", 0, 0);    /* FAT, partition table, automatic cluster size */
+         err = r;
+         sdcard_unmount();
+         sdcard_attemptMountIfUnmounted();
+         if (r == FR_OK) { check(); if (state == SD_OK) state = SD_FORMATOK; }
+         else state = SD_FORMATFAIL;
+      } else if (state == SD_NOCARD && ++t >= 40) {   /* every 2 s: card inserted? */
+         t = 0;
+         check();
+      }
+      chThdSleepMilliseconds(50);
+   }
+   chThdExit((msg_t)0);
+   return 0;
+}
+static msg_t worker_entry(void *arg) { return ((attr_parent *)arg)->worker(); }
+WORKING_AREA(wa_worker, 1536);            /* FatFs + mkfs */
+Thread *thd;
+]]></code.declaration>
+      <code.init><![CDATA[
+state = SD_CHECKING; freemb = 0; fstype = 0; err = 0; hold = 0;
+show = true; dismissed = false; req_format = false;
+kcount = 0; splash_end = 0; s2_prev = false;
+thd = chThdCreateStatic(wa_worker, sizeof(wa_worker), NORMALPRIO - 3, (tfunc_t)worker_entry, (void *)this);
+]]></code.init>
+      <code.dispose><![CDATA[
+chThdTerminate(thd);
+chThdWait(thd);
+]]></code.dispose>
+      <code.krate><![CDATA[
+kcount++;
+bool s2 = palReadPad(SW2_PORT, SW2_PIN);     /* pressed = high */
+int32_t st = state;
+
+/* button S2: only does something while the card is unreadable */
+if (st == SD_UNREADABLE || st == SD_CONFIRM) {
+   if (s2) {
+      hold++;
+      if (st == SD_UNREADABLE && hold > 1500) state = SD_CONFIRM;          /* held > 0.5 s: countdown */
+      if (hold >= HOLD_TO_FORMAT) { state = SD_FORMATTING; req_format = true; hold = 0; }
+   } else if (s2_prev) {                                                 /* released */
+      if (st == SD_UNREADABLE && hold < 1500) dismissed = true;           /* short press: ignore */
+      if (st == SD_CONFIRM) state = SD_UNREADABLE;                        /* released early: cancel */
+      hold = 0;
+   }
+} else hold = 0;
+s2_prev = s2;
+
+/* show the SD screen: 3 s after every result, permanently while it needs a decision */
+if (st == SD_CHECKING) splash_end = kcount + 3 * 3000;
+show = (kcount < splash_end) || st == SD_FORMATTING ||
+       ((st == SD_UNREADABLE || st == SD_CONFIRM || st == SD_FORMATFAIL) && !dismissed);
+if (st == SD_FORMATOK && (int32_t)(splash_end - kcount) < 0) { splash_end = kcount + 3 * 3000; }
+if (st == SD_FORMATOK && kcount + 1 >= splash_end) state = SD_OK;
+
+outlet_ready = (st == SD_OK || st == SD_FORMATOK);
+disp_sdstate = st;
+disp_freemb = freemb;
+]]></code.krate>
+   </obj.normal>
+</objdefs>

@@ -1,0 +1,39 @@
+<objdefs appVersion="1.1.0">
+   <obj.normal id="cue split" uuid="971fc7be-fcd4-427c-992a-302f40078f31">
+      <sDescription>Re-routes the ADAU1961 codec mixers so a click/cue signal is heard on the headphones only.
+Feed the MAIN (mono) signal into audio out LEFT and the CUE (metronome) into audio out RIGHT.
+Result:  Line Out L+R = main only (mono)
+         Headphones L  = main + cue
+         Headphones R  = main
+Writes 3 codec registers at patch start, restores the firmware defaults when the patch stops.
+Register bits verified against the Linux adau1761 driver (same mixer block as ADAU1961).</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets/>
+      <outlets/>
+      <displays/>
+      <params/>
+      <attribs/>
+      <includes/>
+      <code.declaration><![CDATA[
+/* ADAU1961 playback mixer registers (see firmware codec_ADAU1961.h) */
+#define CUE_R22_PMIXL0 0x401C  /* left playback mixer  -> LHP  : bit6 right DAC, bit5 left DAC, bit0 enable */
+#define CUE_R24_PMIXR0 0x401E  /* right playback mixer -> RHP  : same bits */
+#define CUE_R26_PLRML  0x4020  /* left line-out mixer  -> LOUT : bits4:3 from right mixer, bits2:1 from left mixer, bit0 enable */
+#define CUE_R27_PLRMR  0x4021  /* right line-out mixer -> ROUT */
+]]></code.declaration>
+      <code.init><![CDATA[
+ADAU1961_WriteRegister(CUE_R22_PMIXL0, 0x61); /* left mixer  = left DAC (main) + right DAC (cue) -> headphones L */
+ADAU1961_WriteRegister(CUE_R24_PMIXR0, 0x21); /* right mixer = left DAC (main) only               -> headphones R */
+ADAU1961_WriteRegister(CUE_R26_PLRML,  0x11); /* line out L  = right mixer (main), +6 dB like the firmware */
+ADAU1961_WriteRegister(CUE_R27_PLRMR,  0x11); /* line out R  = right mixer (main), firmware default */
+]]></code.init>
+      <code.dispose><![CDATA[
+/* firmware defaults, codec_ADAU1961_SAI.c */
+ADAU1961_WriteRegister(CUE_R22_PMIXL0, 0x21);
+ADAU1961_WriteRegister(CUE_R24_PMIXR0, 0x41);
+ADAU1961_WriteRegister(CUE_R26_PLRML,  0x05);
+ADAU1961_WriteRegister(CUE_R27_PLRMR,  0x11);
+]]></code.dispose>
+   </obj.normal>
+</objdefs>

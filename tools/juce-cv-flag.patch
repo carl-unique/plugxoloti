@@ -1,0 +1,14 @@
+diff --git a/modules/juce_audio_plugin_client/juce_audio_plugin_client_VST3.cpp b/modules/juce_audio_plugin_client/juce_audio_plugin_client_VST3.cpp
+index c216d9e..757daf0 100644
+--- a/modules/juce_audio_plugin_client/juce_audio_plugin_client_VST3.cpp
++++ b/modules/juce_audio_plugin_client/juce_audio_plugin_client_VST3.cpp
+@@ -3319,6 +3319,9 @@ public:
+                 info.flags = (bus->isEnabledByDefault()) ? Vst::BusInfo::kDefaultActive : 0;
+                #endif
+ 
++                if (bus->getName().startsWith ("CV "))   // Plugxoloti patch
++                    info.flags |= Vst::BusInfo::kIsControlVoltage;
++
+                 return kResultTrue;
+             }
+         }

@@ -1,0 +1,8 @@
+# Bundled files are recognised by their SHA-256, so git must not change their line endings.
+/library/** -text
+*.bat text eol=crlf
+*.sh text eol=lf
+# JUCE has Windows line endings, and so has the patch for it
+*.patch -text
+*.ico binary
+*.png binary

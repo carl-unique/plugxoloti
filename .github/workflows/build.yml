@@ -1,0 +1,100 @@
+# Builds Plugxoloti for Windows, Linux and Mac. Every push to main and every pull request is built and tested;
+# a tag such as v0.1.0 also creates a draft release with the files. "Run workflow" on the Actions page starts it by hand.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.system }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: windows, runner: windows-2025, file: Plugxoloti-windows.zip }
+          - { system: linux, runner: ubuntu-24.04, file: Plugxoloti-linux.tar.gz }
+          - { system: macos, runner: macos-26, file: Plugxoloti-macos.zip }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the packages JUCE needs
+        if: matrix.system == 'linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends xvfb libasound2-dev libjack-jackd2-dev libfreetype-dev libfontconfig1-dev libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev libxrandr-dev libxrender-dev libxi-dev
+
+      - name: Cache JUCE and clap-juce-extensions
+        uses: actions/cache@v6
+        with:
+          path: .tools
+          key: tools-${{ matrix.runner }}-${{ hashFiles('setup.*', 'tools/juce-cv-flag.patch') }}
+
+      - name: Build (Windows)
+        if: matrix.system == 'windows'
+        shell: cmd
+        run: call setup.bat && call build.bat
+
+      - name: Build
+        if: matrix.system != 'windows'
+        run: bash setup.sh && bash build.sh
+
+      - name: Pack
+        run: bash tools/package.sh
+
+      # Before the tests, so the files are there to try even if a test fails. A release needs all tests to pass.
+      - uses: actions/upload-artifact@v7
+        with:
+          path: dist/${{ matrix.file }}
+          archive: false
+          if-no-files-found: error
+
+      # The parts "oled" and "link" need a computer that keeps up in real time, so run them on your own PC.
+      - name: Test
+        run: |
+          find build -name 'plugtest*' -type f -perm -u+x -path '*Release*' ! -name '*.pdb' | head -1 > test-path.txt
+          test="$(cat test-path.txt)"; failed=""
+          run() { if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a "$@"; else "$@"; fi; }
+          for part in library trust stop main; do run "./$test" "build/test-$part" $part || failed="$failed $part"; done
+          [ -z "$failed" ] || { echo "Failed:$failed"; exit 1; }
+
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: test-output-${{ matrix.system }}
+          path: build/test-*/*.png
+          if-no-files-found: ignore
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: Plugxoloti-*
+          path: files
+          merge-multiple: true
+      - name: Create a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" files/* --repo "$GITHUB_REPOSITORY" --draft --generate-notes --verify-tag

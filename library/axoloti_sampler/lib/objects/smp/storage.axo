@@ -1,0 +1,871 @@
+<objdefs appVersion="1.1.0">
+   <obj.normal id="storage" uuid="9f86d18d-393a-4954-ac0d-4b845fbfa6ff">
+      <sDescription>SD card storage for smp/sampler + smp/seq: sample library + performances. All file access runs in a
+background thread.
+Layout:  /SAMPLER/last.txt                          performance, sample bank and groove bank to load at start
+         /SAMPLER/SAMPLES/NAME/sample.txt           "active A" / "latest L" (take numbers)
+         /SAMPLER/SAMPLES/NAME/take_N.wav           takes 0, 1, 2, ... (16 bit 48 kHz, mono/stereo); max 5 kept,
+                                                    a new take deletes take_(N-5)
+         /SAMPLER/SAMPLES/NAME/take_N.conf          settings of that take: cut start/end, envelope. Every take has its
+                                                    own; they come back when the take is loaded (older takes too)
+         /SAMPLER/BANKS/Snn/pads.txt                SAMPLE BANK 1..16: per pad the sample name (or -), volume, pan, pitch
+         /SAMPLER/GROOVES/Gnn/grooveNN.txt          GROOVE BANK 1..16: its grooves 1..16 of smp/groove, CSV: line 1 = beats,grid,bars,start,unit;
+                                                    then one line per hit: step,pad,velocity[,pitch,pan,slice start,slice end]
+                                                    (parameters only where the hit differs from the pad); empty + default = no file
+         /SAMPLER/PERFORMANCES/Pnn/perf.txt         PERFORMANCE 1..16 = a pointer: "samples S" + "grooves G" (nothing is copied)
+                                                    + "bpm N": the tempo. One tempo for the whole performance, saved
+                                                    here whenever it is changed in an editor; a groove bank has none
+- Three things can be loaded / saved: a sample bank, a groove bank, or a performance (= both banks at once).
+  Changes are always saved where they belong: pads -> sample bank in use, grooves -> groove bank in use,
+  tempo -> the current performance.
+- At start: loads what last.txt names (default: performance 1).
+- Recording on a pad: new take in the pad's sample (or a new sample "sampleN" on an empty pad).
+- SHIFT + CC pad = step to the next older take (wraps); on an empty pad = bring back the last removed sample.
+- SHIFT + note pad = remove the sample from the pad (the sample stays in the library).
+- Pads + tempo (incl. volume/pan) and changed grooves are saved 3 s after the last change. Save-as copies pads,
+  tempo and grooves.
+- Editor API: assign(pad, library index; 0 = empty), scan_library(); library: lib_count, lib_name[].
+- API (from smp/ctrl): load(kind, n), save_as(kind, n) with kind 0 = sample bank, 1 = performance, 2 = groove bank;
+  perf_bank(kind, n) = load that bank AND make the current performance point to it (PERFORM setup page);
+  deleted(pad), undo(pad); 0-based. The stored tempo (smp/seq) is saved with the current performance whenever it changes.
+Reading accepts mono/stereo, 16/24 bit PCM WAV (kept mono/stereo, cut to what fits in the pool); 16 bit files are
+read straight into the sample pool (no copy). Loading a performance keeps pads whose sample + take are already in memory.</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets/>
+      <outlets/>
+      <displays>
+         <int32.label name="patch" description="current performance (1..16)"/>
+         <int32.label name="sbank" description="sample bank in use (1..16)"/>
+         <int32.label name="gbank" description="groove bank in use (1..16)"/>
+         <int32.label name="errors" description="file errors (see Ksoloti log)"/>
+      </displays>
+      <params/>
+      <attribs>
+         <objref name="sampler"/>
+         <objref name="seq"/>
+         <objref name="groove"/>
+         <objref name="sd"/>
+      </attribs>
+      <includes/>
+      <code.declaration><![CDATA[
+#define NSL 16
+#define IOBUF 4096
+#define POOL_BLKBITS 14              /* must match smp/sampler BLKBITS */
+#define NAMELEN 24                   /* sample folder names (longer ones are skipped) */
+#define MAXLIB 96                    /* samples shown in the editor */
+#define MAXTAKES 5
+#define PLEN 96
+
+/* ---- state (read by smp/ctrl and the display) ---- */
+volatile int32_t cur;               /* performance loaded / saved last, 0-based */
+volatile int32_t cur_s, cur_g;      /* sample bank / groove bank in use, 0-based */
+volatile int32_t perf_s, perf_g;    /* the banks performance 'cur' points to (differs from cur_s / cur_g = a bank was changed since) */
+volatile uint32_t exists, exists_s, exists_g;   /* bit per performance / sample bank / groove bank that exists */
+volatile bool busy;
+volatile int32_t prog_done, prog_total;   /* progress of the current job */
+volatile char job;                  /* 'L' load, 'S' save, 'W' take write, 'P' pads / tempo / grooves, 'U' take, 'A' assign, 0 idle */
+volatile int32_t errors;
+volatile bool started;              /* first load done */
+char pad_name[NSL][NAMELEN];        /* sample of each pad, "" = empty */
+char old_name[NSL][NAMELEN];        /* do_load: pads before the load (unchanged ones are not read again) */
+volatile uint32_t short_mask;       /* bit per pad: its sample was cut because the pool was full */
+uint32_t seen_gchanges, groove_at;  /* k-rate: last groove change */
+char removed[NSL][NAMELEN];         /* last removed sample per pad (SHIFT + CC pad brings it back) */
+char lib_name[MAXLIB][NAMELEN];     /* sample library, sorted */
+volatile int32_t lib_count;
+volatile int32_t take_now[NSL], take_cnt[NSL], take_idx[NSL];   /* active take, takes kept, position of the active one */
+char toast[28];                     /* short message for the display */
+volatile uint32_t toast_until;
+
+/* ---- requests (from k-rate) ---- */
+volatile int32_t req_load[3], req_save[3];   /* per kind: 0 = sample bank, 1 = performance, 2 = groove bank; -1 = none */
+volatile uint32_t req_cycle, req_restore, dirty_slots, deleted_slots, req_assign_mask;
+int32_t req_assign_lib[NSL];
+volatile bool req_scan, pat_dirty;
+volatile bool perf_follow, perf_dirty;   /* the load in progress / the tempo belongs to the current performance: rewrite its perf.txt */
+volatile uint32_t pat_dirty_at;
+
+/* ---- k-rate bookkeeping ---- */
+volatile uint32_t kcount;
+uint32_t seen_rec_count, last_sig, saved_cfg, last_cfg, cfg_at, seen_tempo;
+volatile bool resync;               /* thread asks k-rate to take the current tempo / mix as "saved" */
+
+/* ---- thread buffers (members: not on the thread stack) ---- */
+uint8_t *io;                        /* IOBUF bytes in SRAM2: SD DMA cannot reach CCM RAM */
+char path[PLEN], path2[PLEN], lfn[NAMELEN + 8];
+FIL fil, fil2;
+FILINFO fno;
+DIR dir;
+
+/* ---- API ---- */
+void load(int kind, int n) { if (n >= 0 && n < 16 && kind >= 0 && kind < 3) req_load[kind] = n; }
+void perf_bank(int kind, int n) { if (kind == 0 || kind == 2) { load(kind, n); perf_follow = true; } }
+void save_as(int kind, int n) { if (n >= 0 && n < 16 && kind >= 0 && kind < 3) req_save[kind] = n; }
+void deleted(int s) { if (s >= 0 && s < NSL) deleted_slots |= 1u << s; }
+void undo(int s) { if (s >= 0 && s < NSL) { if (pad_name[s][0]) req_cycle |= 1u << s; else req_restore |= 1u << s; } }
+void assign(int s, int li) { if (s >= 0 && s < NSL) { req_assign_lib[s] = li; req_assign_mask |= 1u << s; } }
+void scan_library(void) { req_scan = true; }
+int lib_index(const char *n) { for (int i = 0; i < lib_count; i++) if (!strcmp(lib_name[i], n)) return i; return -1; }
+
+/* ---------------- helpers (thread only) ---------------- */
+void fail(const char *what, FRESULT r) { errors++; LogTextMessage("storage: %s failed (%d): %s", what, (int)r, path); }
+void say(const char *s) { strncpy(toast, s, sizeof(toast) - 1); toast[sizeof(toast) - 1] = 0; toast_until = kcount + 2 * 3000; }
+void smp_dir(char *p, const char *name) { chsnprintf(p, PLEN, "/SAMPLER/SAMPLES/%s", name); }
+void take_path(char *p, const char *name, int id, const char *ext) { chsnprintf(p, PLEN, "/SAMPLER/SAMPLES/%s/take_%d.%s", name, id, ext); }
+void perf_dir(char *p, int n) { chsnprintf(p, PLEN, "/SAMPLER/PERFORMANCES/P%02d", n + 1); }
+void perf_file(char *p, int n, const char *f) { chsnprintf(p, PLEN, "/SAMPLER/PERFORMANCES/P%02d/%s", n + 1, f); }
+void sbank_dir(char *p, int n) { chsnprintf(p, PLEN, "/SAMPLER/BANKS/S%02d", n + 1); }
+void sbank_file(char *p, int n, const char *f) { chsnprintf(p, PLEN, "/SAMPLER/BANKS/S%02d/%s", n + 1, f); }
+void gbank_dir(char *p, int n) { chsnprintf(p, PLEN, "/SAMPLER/GROOVES/G%02d", n + 1); }
+void gbank_file(char *p, int n, const char *f) { chsnprintf(p, PLEN, "/SAMPLER/GROOVES/G%02d/%s", n + 1, f); }
+static void put16(uint8_t *b, uint32_t v) { b[0] = v; b[1] = v >> 8; }
+static void put32(uint8_t *b, uint32_t v) { b[0] = v; b[1] = v >> 8; b[2] = v >> 16; b[3] = v >> 24; }
+static uint32_t get16(const uint8_t *b) { return b[0] | (b[1] << 8); }
+static uint32_t get32(const uint8_t *b) { return b[0] | (b[1] << 8) | (b[2] << 16) | ((uint32_t)b[3] << 24); }
+static int hexv(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; }
+static int num(const char *p) { int v = 0; while (*p >= '0' && *p <= '9') v = v * 10 + (*p++ - '0'); return v; }
+static int snum(const char *p) { return *p == '-' ? -num(p + 1) : num(p); }
+static const char *skipword(const char *p) { while (*p && *p != ' ' && *p != '\n') p++; while (*p == ' ') p++; return p; }
+bool exists_path(const char *p) { return f_stat(p, &fno) == FR_OK; }
+
+/* worker-thread code runs from SRAM3 (64 kB, uploaded/flashed with the patch) to keep SRAM1 free */
+#define SMP_COLD(n) __attribute__((section(".sram3.text." #n), noinline, noclone))   /* noclone: a clone in the same section = "section type conflict" */
+SMP_COLD(scan) void scan(void) {
+   uint32_t m = 0, ms = 0, mg = 0;
+   for (int n = 0; n < 16; n++) {
+      perf_dir(path, n); if (exists_path(path)) m |= 1u << n;
+      sbank_dir(path, n); if (exists_path(path)) ms |= 1u << n;
+      gbank_dir(path, n); if (exists_path(path)) mg |= 1u << n;
+   }
+   exists = m; exists_s = ms; exists_g = mg;
+}
+SMP_COLD(write_text) void write_text(const char *p, int nbytes) {
+   UINT bw;
+   FRESULT r = f_open(&fil, p, FA_WRITE | FA_CREATE_ALWAYS);
+   if (r != FR_OK) { if (p != path) chsnprintf(path, PLEN, "%s", p); fail("open", r); return; }
+   r = f_write(&fil, io, nbytes, &bw);
+   if (r != FR_OK) fail("write", r);
+   f_close(&fil);
+}
+/* read a small text file into io (0-terminated); false if missing */
+SMP_COLD(read_text) bool read_text(const char *p) {
+   UINT br = 0;
+   if (f_open(&fil, p, FA_READ | FA_OPEN_EXISTING) != FR_OK) return false;
+   f_read(&fil, io, IOBUF - 1, &br);
+   f_close(&fil);
+   io[br] = 0;
+   return true;
+}
+
+/* write slot k of the sampler as a WAV (16 bit 48 kHz, 1 or 2 channels) */
+SMP_COLD(write_wav) bool write_wav(const char *p, int k) {
+   int len = attr_sampler.len[k], c = attr_sampler.ch[k];
+   UINT bw;
+   FRESULT r = f_open(&fil, p, FA_WRITE | FA_CREATE_ALWAYS);
+   if (r != FR_OK) { chsnprintf(path, PLEN, "%s", p); fail("open", r); return false; }
+   int32_t total = (int32_t)len * c;                                   /* int16 samples */
+   uint32_t bytes = (uint32_t)total * 2;
+   memcpy(io, "RIFF", 4); put32(io + 4, 36 + bytes); memcpy(io + 8, "WAVEfmt ", 8);
+   put32(io + 16, 16); put16(io + 20, 1); put16(io + 22, c);            /* PCM, 1 or 2 channels */
+   put32(io + 24, 48000); put32(io + 28, 48000 * 2 * c); put16(io + 32, 2 * c); put16(io + 34, 16);
+   memcpy(io + 36, "data", 4); put32(io + 40, bytes);
+   r = f_write(&fil, io, 44, &bw);
+   attr_sampler.rd_begin(0, k);
+   for (int32_t i = 0; r == FR_OK && i < len; ) {
+      int got = attr_sampler.rd_get(0, (int16_t *)io, IOBUF / (2 * c));
+      if (got <= 0) { r = FR_INT_ERR; break; }
+      r = f_write(&fil, io, got * 2 * c, &bw);
+      i += got;
+   }
+   f_close(&fil);
+   if (r != FR_OK) { chsnprintf(path, PLEN, "%s", p); fail("write", r); }
+   return r == FR_OK;
+}
+
+/* read a WAV into slot k and publish it (attr_sampler.loaded); returns frames loaded (0 = missing/unusable) */
+SMP_COLD(read_wav) int read_wav(const char *p, int k) {
+   UINT br;
+   if (f_open(&fil, p, FA_READ | FA_OPEN_EXISTING) != FR_OK) return 0;
+   int result = 0, ch = 0, bits = 0;
+   uint32_t rate = 0, data = 0, dpos = 0;
+   if (f_read(&fil, io, 12, &br) == FR_OK && br == 12 && !memcmp(io, "RIFF", 4) && !memcmp(io + 8, "WAVE", 4)) {
+      /* walk the chunks until "data" */
+      while (f_read(&fil, io, 8, &br) == FR_OK && br == 8) {
+         uint32_t sz = get32(io + 4);
+         if (!memcmp(io, "fmt ", 4)) {
+            if (f_read(&fil, io, 16, &br) != FR_OK || br != 16) break;
+            if (get16(io) != 1 && get16(io) != 0xFFFE) break;          /* PCM (or extensible) only */
+            ch = get16(io + 2); rate = get32(io + 4); bits = get16(io + 14);
+            if (sz > 16) f_lseek(&fil, f_tell(&fil) + sz - 16 + (sz & 1));
+         } else if (!memcmp(io, "data", 4)) { data = sz; dpos = f_tell(&fil); break; }
+         else f_lseek(&fil, f_tell(&fil) + sz + (sz & 1));
+      }
+   }
+   if (data && (ch == 1 || ch == 2) && (bits == 16 || bits == 24)) {
+      int bps = bits / 8, frame = bps * ch;
+      uint32_t frames = data / frame;
+      uint32_t done = 0;
+      bool full = false;
+      if (bits == 16) {
+         /* 16 bit: the file has the pool's layout -> read each pool block straight from the card (no copy) */
+         uint32_t total = frames * ch, si = 0;                          /* int16 */
+         while (si < total) {
+            if (!attr_sampler.ensure(k, si >> POOL_BLKBITS)) { full = true; break; }
+            int32_t avail;
+            int16_t *d = attr_sampler.span(k, si, &avail);
+            uint32_t want = total - si; if (want > (uint32_t)avail) want = avail;
+            if (f_read(&fil, d, want * 2, &br) != FR_OK) break;
+            si += br / 2;
+            if (br < want * 2) break;
+         }
+         done = si / ch;
+      } else {
+      int chunk_frames = IOBUF / frame;
+      while (done < frames && !full) {
+         uint32_t want = frames - done; if (want > (uint32_t)chunk_frames) want = chunk_frames;
+         if (f_read(&fil, io, want * frame, &br) != FR_OK || br < (UINT)frame) break;
+         uint32_t got = br / frame;
+         for (uint32_t i = 0; i < got; i++) {
+            int32_t si = (int32_t)(done + i) * ch;                       /* int16 index in the slot */
+            if (!attr_sampler.ensure(k, si >> POOL_BLKBITS)) { full = true; got = i; break; }
+            int32_t avail;
+            int16_t *d = attr_sampler.span(k, si, &avail);
+            const uint8_t *f = io + i * frame;
+            d[0] = (int16_t)get16(f + 1);                                /* 24 bit: top 16 */
+            if (ch == 2) d[1] = (int16_t)get16(f + 4);
+         }
+         done += got;
+      }
+      }
+#ifdef SMP_VERIFY_LOAD
+      if (bits == 16) {                                                  /* test build: read the file again through io and compare */
+         uint32_t bad = 0, total = done * ch, si = 0;
+         f_lseek(&fil, dpos);
+         while (si < total) {
+            uint32_t want = total - si; if (want > IOBUF / 2) want = IOBUF / 2;
+            if (f_read(&fil, io, want * 2, &br) != FR_OK || br != want * 2) { bad |= 0x80000000u; break; }
+            for (uint32_t i = 0; i < want; i++) { int32_t av; if (*attr_sampler.span(k, si + i, &av) != (int16_t)get16(io + 2 * i)) bad++; }
+            si += want;
+         }
+         LogTextMessage("verify %s: %d samples, %d differ", p, (int)total, (int)bad);
+      }
+#endif
+      if (full) short_mask |= 1u << k;
+      if (full) LogTextMessage("storage: sample memory full, %s cut to %d ms", p, (int)(done / 48));
+      attr_sampler.loaded(k, (int32_t)done, ch);
+      result = (int)done;
+      if (rate != 48000) LogTextMessage("storage: %s has %d Hz, plays at 48000 Hz (pitch differs)", p, (int)rate);
+   } else if (data || ch) {
+      LogTextMessage("storage: %s: unsupported format (%d ch, %d bit)", p, ch, bits);
+   }
+   f_close(&fil);
+   return result;
+}
+
+/* empty a slot in the sampler and wait until the audio thread has stopped its voices */
+SMP_COLD(slot_clear_and_wait) void slot_clear_and_wait(int k) {
+   attr_sampler.clear(k);
+   for (int i = 0; i < 20 && (attr_sampler.len[k] != 0 || attr_sampler.playing(k)); i++) chThdSleepMilliseconds(1);
+}
+/* ---------------- sample metadata (sample.txt) ---------------- */
+SMP_COLD(read_meta) bool read_meta(const char *name, int *active, int *latest) {
+   chsnprintf(path, PLEN, "/SAMPLER/SAMPLES/%s/sample.txt", name);
+   *active = *latest = -1;
+   if (!read_text(path)) return false;
+   for (const char *p = (const char *)io; *p; ) {
+      if (!strncmp(p, "active ", 7)) *active = num(p + 7);
+      else if (!strncmp(p, "latest ", 7)) *latest = num(p + 7);
+      while (*p && *p != '\n') p++;
+      if (*p) p++;
+   }
+   return *latest >= 0;
+}
+SMP_COLD(write_meta) void write_meta(const char *name, int active, int latest) {
+   chsnprintf(path, PLEN, "/SAMPLER/SAMPLES/%s/sample.txt", name);
+   int o = chsnprintf((char *)io, IOBUF, "# MPK sampler sample v1\nactive %d\nlatest %d\n", active, latest);
+   write_text(path, o);
+}
+/* takes kept: latest-4 .. latest that exist; fills take_cnt/take_idx for the display */
+SMP_COLD(count_takes) void count_takes(int k, const char *name, int active, int latest) {
+   int cnt = 0, idx = 0;
+   for (int id = latest - MAXTAKES + 1; id <= latest; id++) {
+      if (id < 0) continue;
+      take_path(path2, name, id, "wav");
+      if (exists_path(path2)) { cnt++; if (id == active) idx = cnt; }
+   }
+   take_now[k] = active; take_cnt[k] = cnt; take_idx[k] = idx;
+}
+
+/* ---------------- take settings: take_N.conf next to take_N.wav (cut + envelope) ---------------- */
+SMP_COLD(write_conf) void write_conf(int k) {
+   if (!pad_name[k][0] || take_now[k] < 0) return;
+   take_path(path, pad_name[k], take_now[k], "conf");
+   int o = chsnprintf((char *)io, IOBUF, "# sampoloti take settings v1: cut start end (frames, end 0 = full), env attack hold decay (0-127, decay 127 = off)\ncut %d %d\nenv %d %d %d\n",
+                      (int)attr_sampler.cut_s[k], (int)attr_sampler.cut_e[k],
+                      (int)attr_sampler.env_a[k], (int)attr_sampler.env_h[k], (int)attr_sampler.env_d[k]);
+   write_text(path, o);
+}
+/* write the settings of the pads in mask that changed (to the take they hold now) */
+SMP_COLD(save_confs) void save_confs(uint32_t mask) {
+   uint32_t m = attr_sampler.conf_take(mask);
+   for (int k = 0; k < NSL; k++) if (m & (1u << k)) write_conf(k);
+}
+/* apply the settings of take id to slot k (defaults if it has none); true = the take has a .conf */
+SMP_COLD(read_conf) bool read_conf(int k, const char *name, int id) {
+   int cs = 0, ce = 0, ea = 0, eh = 0, ed = 127;
+   bool ok = false;
+   if (name) { take_path(path, name, id, "conf"); ok = read_text(path); }
+   if (ok) for (const char *p = (const char *)io; *p; ) {
+      const char *q = skipword(p);
+      if (!strncmp(p, "cut ", 4)) { cs = num(q); q = skipword(q); ce = num(q); }
+      else if (!strncmp(p, "env ", 4)) { ea = num(q); q = skipword(q); eh = num(q); q = skipword(q); ed = *q >= '0' && *q <= '9' ? num(q) : 127; }
+      while (*p && *p != '\n') p++;
+      if (*p) p++;
+   }
+   attr_sampler.set_cut(k, cs, ce);
+   attr_sampler.set_env(k, ea, eh, ed);
+   attr_sampler.conf_take(1u << k);                                   /* loaded = saved */
+   return ok;
+}
+
+/* load take id of a sample into slot k */
+SMP_COLD(load_take) bool load_take(int k, const char *name, int id) {
+   take_path(path2, name, id, "wav");
+   return read_wav(path2, k) > 0;
+}
+/* load pad k from its sample (active take) */
+/* (+ its take settings; false = the take has no .conf: defaults) */
+SMP_COLD(load_pad) bool load_pad(int k) {
+   slot_clear_and_wait(k);
+   short_mask &= ~(1u << k);
+   take_now[k] = -1; take_cnt[k] = 0; take_idx[k] = 0;
+   read_conf(k, 0, 0);                                               /* defaults */
+   if (!pad_name[k][0]) return false;
+   int active, latest;
+   if (!read_meta(pad_name[k], &active, &latest)) { LogTextMessage("storage: sample %s missing", pad_name[k]); return false; }
+   if (active < 0 || active > latest) active = latest;
+   bool conf = false;
+   if (!load_take(k, pad_name[k], active)) LogTextMessage("storage: %s take %d missing", pad_name[k], active);
+   else conf = read_conf(k, pad_name[k], active);
+   count_takes(k, pad_name[k], active, latest);
+   return conf;
+}
+
+/* do_load: pad k already holds the sample + take the new performance wants (and holds it completely) */
+SMP_COLD(keep_pad) bool keep_pad(int k) {
+   if (!pad_name[k][0] || strcmp(pad_name[k], old_name[k]) || attr_sampler.len[k] <= 0 || (short_mask & (1u << k))) return false;
+   int active, latest;
+   if (!read_meta(pad_name[k], &active, &latest)) return false;
+   if (active < 0 || active > latest) active = latest;
+   return active == take_now[k];
+}
+
+/* ---------------- performance files ---------------- */
+SMP_COLD(write_pads) void write_pads(int n) {
+   sbank_file(path, n, "pads.txt");
+   int o = chsnprintf((char *)io, IOBUF, "# MPK sampler pads v5: pad sample volume(0-127, 102 = 100%%) pan(0-127, 64 = center) pitch(-12..12)   (cut + envelope: take_N.conf of the sample)\n");
+   for (int k = 0; k < NSL; k++)
+      o += chsnprintf((char *)io + o, IOBUF - o, "p%02d %s %d %d %d\n", k + 1, pad_name[k][0] ? pad_name[k] : "-",
+                      (int)attr_sampler.vol_k[k], (int)attr_sampler.pan_k[k], (int)attr_sampler.pitch_k[k]);
+   o += chsnprintf((char *)io + o, IOBUF - o, "metro %d %d\n", attr_sampler.met_on ? 1 : 0, (int)attr_sampler.met_bpm);
+   write_text(path, o);
+}
+SMP_COLD(read_pads) void read_pads(int n) {
+   for (int k = 0; k < NSL; k++) { pad_name[k][0] = 0; attr_sampler.set_pad(k, 102, 64, 0); }
+   attr_sampler.set_metro(false, 100);
+   sbank_file(path, n, "pads.txt");
+   if (!read_text(path)) return;
+   for (char *p = (char *)io; *p; ) {
+      char *line = p;
+      while (*p && *p != '\n') p++;
+      if (*p) *p++ = 0;
+      if (!strncmp(line, "metro ", 6)) { const char *q = line + 6; int on = num(q); q = skipword(q); attr_sampler.set_metro(on != 0, *q ? num(q) : 100); continue; }
+      if (line[0] != 'p') continue;
+      int k = num(line + 1) - 1;
+      if (k < 0 || k >= NSL) continue;
+      const char *q = skipword(line);                                 /* sample name */
+      int i = 0;
+      while (q[i] && q[i] != ' ' && i < NAMELEN - 1) { pad_name[k][i] = q[i]; i++; }
+      pad_name[k][i] = 0;
+      if (!strcmp(pad_name[k], "-")) pad_name[k][0] = 0;
+      q = skipword(q);
+      int v = *q ? num(q) : 102;
+      q = skipword(q);
+      int pn = *q ? num(q) : 64;
+      q = skipword(q);
+      int pt = *q ? snum(q) : 0;
+      attr_sampler.set_pad(k, v, pn, pt);
+   }
+}
+/* text files of any size are written and read in pieces (io is 4 kB) */
+int pat_o; FRESULT pat_r;
+SMP_COLD(pat_flush) void pat_flush(void) {
+   UINT bw;
+   if (pat_r == FR_OK && pat_o) pat_r = f_write(&fil, io, pat_o, &bw);
+   pat_o = 0;
+}
+
+int gl_n; bool gl_first;             /* read_groove: groove being read, its settings line is still to come */
+/* groove file = CSV. Line 1 = settings: beats,grid,bars,start,unit (beats per bar; grid = steps per quarter note;
+   length in bars; start 0..6; beat unit 4 / 8 / 16, 4 if missing). Every further line = one hit: step,pad,velocity
+   and, only if the hit differs from the pad, ,pitch,pan,slicestart,sliceend (an empty field = the pad's value).
+   step and pad count from 1. Lines starting with # are ignored. */
+SMP_COLD(groove_line) void groove_line(char *line) {
+   if (!line[0] || line[0] == '#') return;
+   int f[7]; bool has[7]; int nf = 0;
+   const char *q = line;
+   while (nf < 7) {
+      has[nf] = *q == '-' || (*q >= '0' && *q <= '9');
+      f[nf] = has[nf] ? snum(q) : 0;
+      nf++;
+      while (*q && *q != ',') q++;
+      if (!*q) break;
+      q++;
+   }
+   for (int i = nf; i < 7; i++) { has[i] = false; f[i] = 0; }
+   if (gl_first) {
+      gl_first = false;
+      attr_groove.load_meter(gl_n, f[0], f[1], has[4] ? f[4] : 4); attr_groove.load_bars(gl_n, f[2]);
+      if (has[3]) attr_groove.load_launch(gl_n, f[3]);
+      return;
+   }
+   if (nf < 3) return;
+   attr_groove.load_hit(gl_n, f[0] - 1, f[1] - 1, f[2]);
+   if (has[3] || has[4] || has[5] || has[6])
+      attr_groove.load_par(gl_n, f[0] - 1, f[1] - 1, f[3], has[4] ? f[4] & 127 : 0xFF, has[5] ? f[5] & 127 : 0xFF, has[6] ? f[6] & 127 : 0xFF);
+}
+/* read a groove file of any size line by line; false if missing */
+SMP_COLD(read_lines) bool read_lines(const char *p) {
+   if (f_open(&fil, p, FA_READ | FA_OPEN_EXISTING) != FR_OK) return false;
+   int have = 0; bool eof = false;
+   while (!eof || have > 0) {                                        /* io holds complete lines + the start of the next */
+      UINT br = 0;
+      if (!eof) { if (f_read(&fil, io + have, IOBUF - 1 - have, &br) != FR_OK || br == 0) eof = true; else have += br; }
+      char *q = (char *)io, *end = q + have;
+      while (q < end) {
+         char *nl = q;
+         while (nl < end && *nl != '\n') nl++;
+         if (nl == end && !eof && (q != (char *)io || have < IOBUF - 1)) break;   /* incomplete line: read on (a line longer than io is cut) */
+         *nl = 0;                                                    /* (nl == end: io[have], inside the buffer) */
+         if (nl > q && nl[-1] == '\r') nl[-1] = 0;                   /* files edited on a PC */
+         groove_line(q);
+         q = nl < end ? nl + 1 : end;
+      }
+      have = (int)(end - q);
+      for (int i = 0; i < have; i++) io[i] = (uint8_t)q[i];
+   }
+   f_close(&fil);
+   return true;
+}
+
+/* ---------------- grooves (smp/groove): /SAMPLER/PERFORMANCES/Pnn/grooveNN.txt ---------------- */
+void groove_file(char *p, int n, int g) { chsnprintf(p, PLEN, "/SAMPLER/GROOVES/G%02d/groove%02d.txt", n + 1, g + 1); }   /* n = groove bank */
+SMP_COLD(read_groove) void read_groove(int n, int g) {
+   attr_groove.load_begin(g);                                        /* empty, default length */
+   groove_file(path, n, g);
+   gl_n = g; gl_first = true;
+   read_lines(path);
+   attr_groove.load_end(g);
+}
+SMP_COLD(put_opt) void put_opt(int v) {                              /* "," or ",N" */
+   io[pat_o++] = ',';
+   if (v != 0xFF) pat_o += chsnprintf((char *)io + pat_o, IOBUF - pat_o, "%d", v);
+}
+/* write groove g into performance n (CSV, see groove_line); an empty groove with default settings has no file */
+SMP_COLD(write_groove) void write_groove(int n, int g) {
+   groove_file(path, n, g);
+   int steps = attr_groove.steps(g);
+   if (attr_groove.count_hits(g, steps) == 0 && attr_groove.is_default(g)) { f_unlink(path); return; }   /* nothing to keep */
+   pat_r = f_open(&fil, path, FA_WRITE | FA_CREATE_ALWAYS);
+   if (pat_r != FR_OK) { fail("open", pat_r); return; }
+   pat_o = chsnprintf((char *)io, IOBUF, "%d,%d,%d,%d,%d\n", (int)attr_groove.beats[g], (int)attr_groove.grid[g], (int)attr_groove.bars[g], (int)attr_groove.launch[g], (int)attr_groove.unit[g]);
+   for (int st = 0; st < steps; st++) {
+      const uint8_t *c = attr_groove.cell(g, st);
+      for (int pd = 0; pd < 16; pd++) {
+         if (!c[pd]) continue;
+         if (pat_o > IOBUF - 64) pat_flush();
+         pat_o += chsnprintf((char *)io + pat_o, IOBUF - pat_o, "%d,%d,%d", st + 1, pd + 1, (int)(c[pd] & 0x7F));
+         int pt, pn, ss, se;
+         if (attr_groove.get_par(g, st, pd, &pt, &pn, &ss, &se)) {   /* only what differs from the pad */
+            pat_o += chsnprintf((char *)io + pat_o, IOBUF - pat_o, ",%d", pt);
+            put_opt(pn); put_opt(ss); put_opt(se);
+         }
+         io[pat_o++] = '\n';
+      }
+   }
+   pat_flush();
+   f_close(&fil);
+   if (pat_r != FR_OK) fail("write", pat_r);
+}
+SMP_COLD(write_last) void write_last(void) {
+   int o = chsnprintf((char *)io, IOBUF, "perf %d\nsamples %d\ngrooves %d\n", (int)cur + 1, (int)cur_s + 1, (int)cur_g + 1);
+   write_text("/SAMPLER/last.txt", o);
+}
+/* number 1..16 after key in a small text held in io, -1 = not there */
+SMP_COLD(io_num) int io_num(const char *key) {
+   int kl = strlen(key);
+   for (const char *p = (const char *)io; *p; ) {
+      if (!strncmp(p, key, kl)) { int v = num(p + kl) - 1; return v >= 0 && v < 16 ? v : -1; }
+      while (*p && *p != '\n') p++;
+      if (*p) p++;
+   }
+   return -1;
+}
+/* the banks performance n points to (default: bank n for both) and its tempo (0 = none: the groove bank's) */
+SMP_COLD(read_perf) void read_perf(int n, int *sb, int *gb, int *bpm) {
+   *sb = *gb = n; *bpm = 0;
+   perf_file(path, n, "perf.txt");
+   if (!read_text(path)) return;
+   int v = io_num("samples "); if (v >= 0) *sb = v;
+   v = io_num("grooves "); if (v >= 0) *gb = v;
+   for (const char *p = (const char *)io; *p; ) {
+      if (!strncmp(p, "bpm ", 4)) *bpm = num(p + 4);
+      while (*p && *p != '\n') p++;
+      if (*p) p++;
+   }
+}
+/* performance n = sample bank sb + groove bank gb + the tempo. The tempo lives ONLY here: one tempo for everything
+   in the performance; a groove bank has none. */
+SMP_COLD(write_perf) void write_perf(int n, int sb, int gb) {
+   f_mkdir("/SAMPLER/PERFORMANCES");
+   perf_dir(path, n); f_mkdir(path);
+   int o = chsnprintf((char *)io, IOBUF, "# sampoloti performance v2: the sample bank and the groove bank it loads, its tempo\nsamples %d\ngrooves %d\nbpm %d\n",
+                      sb + 1, gb + 1, (int)attr_seq.bpm_s);
+   perf_file(path, n, "perf.txt");
+   write_text(path, o);
+   cur = n; perf_s = sb; perf_g = gb;
+   exists |= 1u << n;
+}
+/* ---------------- /SAMPLER/config.txt (SETTINGS) ---------------- */
+SMP_COLD(read_config) void read_config(void) {
+   if (!read_text("/SAMPLER/config.txt")) return;
+   for (char *p = (char *)io; *p; ) {
+      char *line = p;
+      while (*p && *p != '\n') p++;
+      if (*p) *p++ = 0;
+      const char *v = skipword(line);
+      if (!*v) continue;
+      if (!strncmp(line, "thresh ", 7)) { int d = snum(v); attr_sampler.cfg_thresh_db = d < -60 ? -60 : d > -20 ? -20 : d; }
+      else if (!strncmp(line, "monitor ", 8)) { int m = num(v); attr_sampler.cfg_monitor = m > 100 ? 100 : m; }
+      else if (!strncmp(line, "midithru ", 9)) attr_sampler.cfg_thru = num(v) ? 1 : 0;
+      else if (!strncmp(line, "clickvol ", 9)) { int c = num(v); attr_seq.cfg_clickvol = c > 64 ? 64 : c; }
+      else if (!strncmp(line, "recmode ", 8)) attr_sampler.cfg_recstereo = !strncmp(v, "stereo", 6) ? 1 : 0;
+      else if (!strncmp(line, "countin ", 8)) { int c = num(v); attr_groove.cfg_countbars = c >= 4 ? 4 : c >= 2 ? 2 : 1; }
+      else if (!strncmp(line, "master ", 7)) { int m = num(v); attr_sampler.cfg_master = m > 127 ? 127 : m; }
+      else if (!strncmp(line, "output ", 7)) attr_sampler.cfg_outmono = !strncmp(v, "mono", 4) ? 1 : 0;
+   }
+   attr_sampler.cfg_apply();
+   attr_sampler.rec_stereo = attr_sampler.cfg_recstereo;             /* recording mode after power-on */
+}
+SMP_COLD(write_config) void write_config(void) {
+   int o = chsnprintf((char *)io, IOBUF, "# MPK sampler settings v3\nthresh %d\nmonitor %d\nmidithru %d\nclickvol %d\nrecmode %s\noutput %s\nmaster %d\ncountin %d\n",
+                      (int)attr_sampler.cfg_thresh_db, (int)attr_sampler.cfg_monitor,
+                      (int)attr_sampler.cfg_thru, (int)attr_seq.cfg_clickvol,
+                      attr_sampler.cfg_recstereo ? "stereo" : "mono", attr_sampler.cfg_outmono ? "mono" : "stereo", (int)attr_sampler.cfg_master, (int)attr_groove.cfg_countbars);
+   write_text("/SAMPLER/config.txt", o);
+}
+
+/* ---------------- library ---------------- */
+static int natcmp(const char *a, const char *b) {                    /* "sample2" < "sample13" */
+   while (*a && *b) {
+      if (*a >= '0' && *a <= '9' && *b >= '0' && *b <= '9') {
+         int x = num(a), y = num(b);
+         if (x != y) return x < y ? -1 : 1;
+         while (*a >= '0' && *a <= '9') a++;
+         while (*b >= '0' && *b <= '9') b++;
+      } else {
+         char ca = *a >= 'A' && *a <= 'Z' ? *a + 32 : *a, cb = *b >= 'A' && *b <= 'Z' ? *b + 32 : *b;
+         if (ca != cb) return ca < cb ? -1 : 1;
+         a++; b++;
+      }
+   }
+   return *a ? 1 : *b ? -1 : 0;
+}
+SMP_COLD(scan_lib) void scan_lib(void) {
+   int n = 0;
+   fno.lfname = lfn; fno.lfsize = sizeof(lfn);
+   if (f_opendir(&dir, "/SAMPLER/SAMPLES") == FR_OK) {
+      while (n < MAXLIB && f_readdir(&dir, &fno) == FR_OK && fno.fname[0]) {
+         const char *nm = *fno.lfname ? fno.lfname : fno.fname;
+         if (!(fno.fattrib & AM_DIR) || nm[0] == '.' || (fno.fattrib & AM_HID) || strlen(nm) >= NAMELEN) continue;
+         int i = n++;                                                  /* insertion sort */
+         while (i > 0 && natcmp(lib_name[i - 1], nm) > 0) { memcpy(lib_name[i], lib_name[i - 1], NAMELEN); i--; }
+         strcpy(lib_name[i], nm);
+      }
+      f_closedir(&dir);
+   }
+   fno.lfname = 0; fno.lfsize = 0;
+   lib_count = n;
+}
+/* new sample folder "sampleN" (first free N); returns false if none could be made */
+SMP_COLD(new_sample) bool new_sample(char *out) {
+   for (int i = 1; i < 1000; i++) {
+      chsnprintf(out, NAMELEN, "sample%d", i);
+      smp_dir(path, out);
+      if (!exists_path(path)) { f_mkdir(path); return true; }
+   }
+   return false;
+}
+
+/* ---------------- jobs ---------------- */
+SMP_COLD(load_samples) void load_samples(int n) {                    /* sample bank n */
+   job = 'L'; prog_total = NSL; prog_done = 0;
+   uint32_t t0 = kcount;
+   save_confs(0xFFFF);                                              /* pending take settings belong to the pads as they are now */
+   memcpy(old_name, pad_name, sizeof(old_name));
+   read_pads(n);
+   int kept = 0;
+   for (int k = 0; k < NSL; k++) {
+      if (chThdShouldTerminate()) return;                           /* patch is stopping */
+      if (k != attr_sampler.rec_slot) {                              /* never overwrite a running recording */
+         if (keep_pad(k)) kept++; else load_pad(k);                  /* same sample + take as before: keep it (and its settings) */
+      }
+      prog_done++;
+   }
+   cur_s = n;
+   LogTextMessage("storage: sample bank S%02d loaded in %d ms (%d pads kept)", n + 1, (int)((kcount - t0) / 3), kept);
+}
+SMP_COLD(load_grooves) void load_grooves(int n) {                    /* groove bank n */
+   job = 'L';
+   attr_groove.stop_all();
+   attr_groove.par_reset();
+   for (int g = 0; g < 16; g++) read_groove(n, g);                  /* (the tempo belongs to the performance: unchanged) */
+   attr_groove.take_dirty();                                         /* loaded = saved */
+   cur_g = n;
+}
+SMP_COLD(save_sbank) void save_sbank(int n) {                        /* pads -> sample bank n */
+   f_mkdir("/SAMPLER/BANKS");
+   sbank_dir(path, n); f_mkdir(path);
+   write_pads(n);
+   exists_s |= 1u << n;
+}
+SMP_COLD(make_gbank) void make_gbank(int n) {                        /* the folder of groove bank n */
+   f_mkdir("/SAMPLER/GROOVES");
+   gbank_dir(path, n); f_mkdir(path);
+   exists_g |= 1u << n;
+}
+/* everything not saved yet -> the banks in use (before another bank is loaded / a save-as) */
+SMP_COLD(flush_changes) void flush_changes(void) {
+   if (!started) return;
+   if (pat_dirty) { pat_dirty = false; save_sbank(cur_s); }
+   if (perf_dirty) { perf_dirty = false; write_perf(cur, perf_s, perf_g); }
+   save_confs(0xFFFF);
+   uint32_t m = attr_groove.take_dirty();
+   if (m) { make_gbank(cur_g); for (int g = 0; g < 16; g++) if (m & (1u << g)) write_groove(cur_g, g); }
+}
+/* kind 0 = sample bank n, 2 = groove bank n, 1 = performance n (= the two banks it points to) */
+SMP_COLD(do_load) void do_load(int kind, int n) {
+   flush_changes();                                                  /* what was changed goes to the banks that are still in use */
+   if (kind == 0) load_samples(n);
+   else if (kind == 2) load_grooves(n);
+   else {
+      int sb, gb, bpm;
+      read_perf(n, &sb, &gb, &bpm);
+      load_samples(sb);
+      load_grooves(gb);
+      if (bpm) attr_seq.set_stored(bpm);                              /* the performance's tempo */
+      cur = n; perf_s = sb; perf_g = gb;
+   }
+   resync = true;                                                    /* loaded state = saved state */
+   write_last();
+}
+SMP_COLD(do_save_as) void do_save_as(int kind, int n) {
+   job = 'S';
+   flush_changes();
+   if (kind == 0) { save_sbank(n); cur_s = n; }                       /* samples live in the library: nothing to copy */
+   else if (kind == 2) {
+      make_gbank(n);
+      for (int g = 0; g < 16; g++) write_groove(n, g);
+      cur_g = n;
+   } else write_perf(n, cur_s, cur_g);                               /* a performance is only a pointer to the two banks in use (+ tempo) */
+   resync = true;
+   write_last();
+}
+/* a recording finished on pad k: new take of its sample (or a new sample on an empty pad) */
+SMP_COLD(save_take) void save_take(int k) {
+   job = 'W';
+   if (attr_sampler.len[k] <= 0) return;
+   bool fresh = !pad_name[k][0];
+   if (fresh && !new_sample(pad_name[k])) { pad_name[k][0] = 0; LogTextMessage("storage: cannot create a sample folder"); return; }
+   int active, latest;
+   if (!read_meta(pad_name[k], &active, &latest)) latest = -1;
+   int id = latest + 1;
+   take_path(path2, pad_name[k], id, "wav");
+   if (!write_wav(path2, k)) return;
+   write_meta(pad_name[k], id, id);
+   take_path(path2, pad_name[k], id - MAXTAKES, "wav"); f_unlink(path2);   /* keep 5 takes */
+   take_path(path2, pad_name[k], id - MAXTAKES, "conf"); f_unlink(path2);
+   count_takes(k, pad_name[k], id, id);
+   attr_sampler.conf_take(1u << k);
+   write_conf(k);                                                    /* the new take: full length, the pad's envelope */
+   chsnprintf(path, PLEN, "%.12s take %d", pad_name[k], id); say(path);   /* toasts: max 21 chars (one display line) */
+   if (fresh) { save_sbank(cur_s); scan_lib(); }
+}
+/* SHIFT + CC pad: next older take (wraps to the newest) */
+SMP_COLD(cycle_take) void cycle_take(int k) {
+   job = 'U';
+   int active, latest;
+   if (!pad_name[k][0] || !read_meta(pad_name[k], &active, &latest)) return;
+   if (active < 0 || active > latest) active = latest;
+   int id = active;
+   for (int i = 0; i < MAXTAKES; i++) {                             /* find the next existing older take */
+      id--;
+      if (id < 0 || id < latest - MAXTAKES + 1) id = latest;
+      take_path(path2, pad_name[k], id, "wav");
+      if (exists_path(path2)) break;
+   }
+   if (id == active) { say("only one take"); return; }
+   save_confs(1u << k);                                              /* settings of the take that leaves */
+   slot_clear_and_wait(k);
+   if (load_take(k, pad_name[k], id)) { read_conf(k, pad_name[k], id); write_meta(pad_name[k], id, latest); }   /* + that take's own settings */
+   count_takes(k, pad_name[k], id, latest);
+   chsnprintf(path, PLEN, "%.6s take %d (%d/%d)", pad_name[k], id, (int)take_idx[k], (int)take_cnt[k]); say(path);
+}
+SMP_COLD(do_remove) void do_remove(int k) {
+   if (!pad_name[k][0]) return;
+   save_confs(1u << k);
+   strcpy(removed[k], pad_name[k]);
+   chsnprintf(path, PLEN, "pad %d: %.5s removed", k + 1, pad_name[k]); say(path);
+   pad_name[k][0] = 0;
+   take_now[k] = -1; take_cnt[k] = 0;
+   save_sbank(cur_s);
+}
+SMP_COLD(do_assign) void do_assign(int k, const char *name) {
+   job = 'A';
+   save_confs(1u << k);
+   if (name) { strncpy(pad_name[k], name, NAMELEN - 1); pad_name[k][NAMELEN - 1] = 0; }
+   else pad_name[k][0] = 0;
+   load_pad(k);
+   save_sbank(cur_s);
+   chsnprintf(path, PLEN, "pad %d = %.12s", k + 1, pad_name[k][0] ? pad_name[k] : "empty"); say(path);
+}
+
+SMP_COLD(worker) msg_t worker(void) {
+   static uint8_t iobuf[IOBUF] __attribute__ ((section (".sram2"), aligned (4)));   /* SD DMA: SRAM, word aligned */
+   io = iobuf;
+   /* wait for a readable card (smp/sd check: 1 = OK, 6 = formatted) */
+   while (!chThdShouldTerminate() && !(attr_sd.state == 1 || attr_sd.state == 6)) chThdSleepMilliseconds(100);
+   if (!chThdShouldTerminate()) {
+      busy = true;
+      f_mkdir("/SAMPLER");
+      f_mkdir("/SAMPLER/PERFORMANCES");
+      f_mkdir("/SAMPLER/SAMPLES");
+      read_config();
+      saved_cfg = attr_sampler.cfg_changes;
+      int pf = 0, sb = -1, gb = -1;
+      if (read_text("/SAMPLER/last.txt")) {
+         pf = io_num("perf "); sb = io_num("samples "); gb = io_num("grooves ");
+         if (pf < 0) pf = 0;
+      }
+      int ps, pg, pbpm;
+      read_perf(pf, &ps, &pg, &pbpm);
+      scan();
+      scan_lib();
+      load_samples(sb >= 0 ? sb : ps);
+      load_grooves(gb >= 0 ? gb : pg);
+      cur = pf; perf_s = ps; perf_g = pg;
+      if (pbpm) attr_seq.set_stored(pbpm);                           /* the performance's tempo */
+      resync = true;
+      started = true;
+      busy = false; job = 0;
+   }
+   while (!chThdShouldTerminate()) {
+      int rk = -1;                                                    /* a save-as or load request of any kind */
+      for (int k = 0; k < 3 && rk < 0; k++) if (req_save[k] >= 0 || req_load[k] >= 0) rk = k;
+      if (rk >= 0 && req_save[rk] >= 0) { int n = req_save[rk]; req_save[rk] = -1; busy = true; do_save_as(rk, n); scan(); }
+      else if (rk >= 0) {
+         int n = req_load[rk]; req_load[rk] = -1; busy = true; do_load(rk, n);
+         if (perf_follow && rk != 1) { perf_follow = false; write_perf(cur, cur_s, cur_g); }   /* setup page: the performance now points to this bank */
+      }
+      else if (req_scan) { req_scan = false; busy = true; scan_lib(); }
+      else if (req_assign_mask) {
+         uint32_t m = req_assign_mask; req_assign_mask = 0; busy = true;
+         for (int k = 0; k < NSL; k++) if (m & (1u << k)) {
+            int li = req_assign_lib[k];
+            do_assign(k, li > 0 && li <= lib_count ? lib_name[li - 1] : 0);
+         }
+      }
+      else if (deleted_slots) {
+         uint32_t m = deleted_slots; deleted_slots = 0; busy = true;
+         for (int k = 0; k < NSL; k++) if (m & (1u << k)) do_remove(k);
+      }
+      else if (req_cycle) {
+         uint32_t m = req_cycle; req_cycle = 0; busy = true;
+         for (int k = 0; k < NSL; k++) if (m & (1u << k)) cycle_take(k);
+      }
+      else if (req_restore) {
+         uint32_t m = req_restore; req_restore = 0; busy = true;
+         for (int k = 0; k < NSL; k++) if ((m & (1u << k)) && removed[k][0] && !pad_name[k][0]) do_assign(k, removed[k]);
+      }
+      else if (dirty_slots) {
+         uint32_t m = dirty_slots; dirty_slots = 0; busy = true;
+         for (int k = 0; k < NSL; k++) if (m & (1u << k)) save_take(k);
+      }
+      else if (attr_sampler.cfg_changes != saved_cfg && kcount - cfg_at > 2 * 3000) {
+         saved_cfg = attr_sampler.cfg_changes; busy = true; job = 'P';
+         write_config();
+      }
+      else if ((pat_dirty || perf_dirty || attr_sampler.conf_dirty) && kcount - pat_dirty_at > 3 * 3000) {
+         busy = true; job = 'P';
+         if (pat_dirty) { pat_dirty = false; save_sbank(cur_s); }
+         if (perf_dirty) { perf_dirty = false; write_perf(cur, perf_s, perf_g); }   /* the stored tempo changed: it belongs to the performance */
+         save_confs(0xFFFF);                                         /* cut / envelope: to each pad's take */
+      }
+      else if (attr_groove.dirty && kcount - groove_at > 3 * 3000) {
+         uint32_t m = attr_groove.take_dirty(); busy = true; job = 'P';
+         make_gbank(cur_g);
+         for (int g = 0; g < 16; g++) if (m & (1u << g)) write_groove(cur_g, g);
+      }
+      else { busy = false; job = 0; }
+      chThdSleepMilliseconds(20);
+   }
+   chThdExit((msg_t)0);
+   return 0;
+}
+static msg_t worker_entry(void *arg) { return ((attr_parent *)arg)->worker(); }
+WORKING_AREA(wa_worker, 3072);       /* FatFs with long file names uses the stack */
+Thread *thd;
+]]></code.declaration>
+      <code.init><![CDATA[
+cur = cur_s = cur_g = perf_s = perf_g = 0; exists = exists_s = exists_g = 0; busy = false; prog_done = prog_total = 0; job = 0; errors = 0; started = false;
+for (int k = 0; k < 3; k++) req_load[k] = req_save[k] = -1;
+req_cycle = req_restore = dirty_slots = deleted_slots = req_assign_mask = 0;
+perf_follow = perf_dirty = false;
+req_scan = false; pat_dirty = false; pat_dirty_at = 0; lib_count = 0; toast[0] = 0; toast_until = 0;
+short_mask = 0; seen_gchanges = 0; groove_at = 0; memset(old_name, 0, sizeof(old_name));
+seen_tempo = 0;
+kcount = 0; seen_rec_count = 0; last_sig = 0; resync = true; saved_cfg = last_cfg = 0; cfg_at = 0;
+for (int k = 0; k < NSL; k++) { pad_name[k][0] = 0; removed[k][0] = 0; take_now[k] = -1; take_cnt[k] = 0; take_idx[k] = 0; req_assign_lib[k] = 0; }
+/* FILINFO.lfname must be NULL (or a valid buffer): with long file names enabled FatFs writes through it */
+memset(&fno, 0, sizeof(fno));
+memset(&fil, 0, sizeof(fil));
+memset(&fil2, 0, sizeof(fil2));
+thd = chThdCreateStatic(wa_worker, sizeof(wa_worker), NORMALPRIO - 3, (tfunc_t)worker_entry, (void *)this);
+]]></code.init>
+      <code.dispose><![CDATA[
+chThdTerminate(thd);
+chThdWait(thd);
+]]></code.dispose>
+      <code.krate><![CDATA[
+kcount++;
+/* finished recording -> save it as a new take */
+uint32_t rc = attr_sampler.rec_count;
+if (rc != seen_rec_count) {
+   seen_rec_count = rc;
+   if (started && attr_sampler.last_rec >= 0) dirty_slots |= 1u << attr_sampler.last_rec;
+}
+/* volume / pan / pitch changed -> save the pads 3 s after the last change */
+uint32_t sig = attr_sampler.mix_changes;
+if (attr_seq.tempo_changes != seen_tempo) { seen_tempo = attr_seq.tempo_changes; if (started) { perf_dirty = true; pat_dirty_at = kcount; } }   /* stored tempo -> the performance */
+if (attr_sampler.cfg_changes != last_cfg) { last_cfg = attr_sampler.cfg_changes; cfg_at = kcount; }   /* settings: save 2 s after the last change */
+if (resync) { resync = false; last_sig = sig; }
+else if (started && sig != last_sig) { last_sig = sig; pat_dirty = true; pat_dirty_at = kcount; }
+if (attr_groove.changes != seen_gchanges) { seen_gchanges = attr_groove.changes; groove_at = kcount; }   /* grooves: save 3 s after the last change */
+disp_patch = cur + 1;
+disp_sbank = cur_s + 1;
+disp_gbank = cur_g + 1;
+disp_errors = errors;
+]]></code.krate>
+   </obj.normal>
+</objdefs>

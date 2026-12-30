@@ -1,0 +1,750 @@
+<objdefs appVersion="1.1.0">
+   <obj.normal id="sampler screen" uuid="3f709756-cac5-47fe-a905-3e3ba5ffbb28">
+      <sDescription>OLED screens for smp/ctrl + smp/sampler + smp/seq (two-colour layout: yellow rows 0..15 = status, blue = content).
+Yellow: program name, mode hint, state.  Blue, by program:
+SAMPLER   : 16 slots (4 x 4), length bar, flashes while playing.  While recording: REC + level + time.
+            After a recording: the waveform for 3 s.
+GROOVE REC / EDIT: the selected groove, 1 or 2 bars x 16 pads, dotted beat lines; playhead / cursor box.
+GROOVES   : 16 grooves (4 x 4) with a fill bar = position in the loop, waiting ones blink; bar to the next launch point.
+BANKS     : SAMPLE BANK / PERFORMANCE / GROOVE BANK: 16 slots, which exist on the card, the one in use, progress.
+SD card status from smp/sd check (after start, and while a format decision is pending).
+Drawing runs in the display thread of smp/oled gfx (10 fps), not in the audio thread.</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets/>
+      <outlets/>
+      <displays/>
+      <params/>
+      <attribs>
+         <objref name="display"/>
+         <objref name="ctrl"/>
+         <objref name="sampler"/>
+         <objref name="seq"/>
+         <objref name="groove"/>
+         <objref name="sd"/>
+         <objref name="storage"/>
+      </attribs>
+      <includes/>
+      <code.declaration><![CDATA[
+#define ZONE 16
+volatile uint32_t kcount;     /* written in k-rate, read by the display thread */
+bool registered;
+uint32_t last_sig;            /* k-rate: beat light / step state at the last redraw request */
+
+/* display-thread state (members, not on the 1 KB display-thread stack) */
+char buf[26];
+uint32_t seen_rec_count;
+uint32_t wave_until;
+int32_t wave_slot, wave_len;          /* cached waveform: slot + its length when cached */
+uint8_t wave[128];
+int32_t peak[128];
+
+/* display-thread code runs from SRAM3 (uploaded/flashed with the patch) to keep SRAM1 free */
+#define SCR_COLD(n) __attribute__((section(".sram3.text." #n), noinline, noclone))
+SCR_COLD(cache_wave) void cache_wave(int s) {
+   /* sequential read: peak per column */
+   int n = attr_sampler.len[s], c = attr_sampler.ch[s];
+   int maxv = 1, x = 0, m = 0;
+   int32_t f = 0, next = n / 128;
+   int16_t tmp[64];
+   for (int i = 0; i < 128; i++) peak[i] = 0;
+   attr_sampler.rd_begin(1, s);
+   while (f < n && x < 128) {
+      int got = attr_sampler.rd_get(1, tmp, 64 / c);
+      if (got <= 0) break;
+      for (int i = 0; i < got && x < 128; i++, f++) {
+         for (int cc = 0; cc < c; cc++) { int v = tmp[i * c + cc]; v = v < 0 ? -v : v; if (v > m) m = v; }
+         if (f + 1 >= next) { peak[x] = m; if (m > maxv) maxv = m; m = 0; x++; next = (int32_t)((int64_t)n * (x + 1) / 128); }
+      }
+   }
+   for (int i = 0; i < 128; i++) wave[i] = (uint8_t)(peak[i] * 23 / maxv);
+   wave_slot = s; wave_len = n;
+}
+
+/* text rules (5x7 font, 6 px per char, 21 chars per line): two texts on one line keep >= 1 char between them;
+   numbers are printed with a fixed width (%2d, %3d ...) so they never jump; too long -> shorter text, not overlap */
+/* draw at most maxc chars of s */
+SCR_COLD(textn) void textn(int x, int y, const char *s, int maxc) {
+   char t[22];
+   if (maxc > 21) maxc = 21;
+   if (maxc < 1) return;                                             /* chsnprintf: precision 0 = no limit */
+   chsnprintf(t, sizeof(t), "%.*s", maxc, s);
+   attr_display.text(x, y, t, 1);
+}
+/* yellow line 1: program name left (max 8 chars), hint right; the name blinks inverted while the SD card is busy.
+   w > 0: the hint is w chars wide (padded), so it starts at the same x every frame */
+SCR_COLD(title) void title(const char *extra, int w = 0) {
+   char nm[16];
+   if (attr_ctrl.program == 0) chsnprintf(nm, sizeof(nm), "PLAY S%d", (int)attr_storage.cur_s + 1);   /* PLAY shows the sample bank */
+   else if (!strcmp(attr_ctrl.program_name(), "PROGRAM")) chsnprintf(nm, sizeof(nm), "PROGRAM %d", (int)attr_ctrl.program + 1);
+   else chsnprintf(nm, sizeof(nm), "%s", attr_ctrl.program_name());
+   attr_display.text(0, 0, nm, 1);
+   int nw = attr_display.textwidth(nm, false);
+   if (attr_storage.busy && (kcount / 600) & 1) attr_display.invert(0, 0, nw, 8);
+   if (!extra) return;
+   int ew = w > 0 ? w : (int)strlen(extra);
+   int room = (128 - nw - 6 + 1) / 6;                                /* chars that fit right of the name + 1 char gap */
+   int skip = ew > room ? ew - room : 0;                              /* never overlap: drop leading chars (guard) */
+   if (skip > (int)strlen(extra)) skip = strlen(extra);
+   attr_display.text(128 - (ew - skip) * 6, 0, extra + skip, 1);
+}
+SCR_COLD(level_meter) void level_meter(int y, int h) {
+   int lv = attr_sampler.level;
+   int w = 0; while ((w + 1) * (w + 1) * 32767 / (118 * 118) <= lv && w < 118) w++;
+   attr_display.rect(8, y, 120, h, 1);
+   for (int x = 0; x < w; x += 3) attr_display.fillrect(10 + x, y + 2, 2, h - 4, 1);
+   attr_display.text(0, y + (h - 7) / 2, "L", 1);
+}
+
+SCR_COLD(draw_rec) void draw_rec(void) {
+   int s = attr_sampler.rec_slot;
+   bool waiting = attr_sampler.rec_waiting;
+   uint32_t ms = waiting ? 0 : (uint32_t)attr_sampler.rec_pos / 48;   /* tap: counts from the sound onset */
+   if ((kcount / 1500) & 1) attr_display.fillrect(1, 2, 11, 11, 1);
+   chsnprintf(buf, sizeof(buf), attr_sampler.rec_tap ? "TAP %d" : "REC %d", s + 1);
+   attr_display.textbig(16, 1, buf, 1);
+   if (waiting) attr_display.text(92, 4, "wait", 1);
+   else { chsnprintf(buf, sizeof(buf), "%2d.%ds", (int)(ms / 1000), (int)(ms / 100 % 10)); attr_display.text(92, 4, buf, 1); }
+   level_meter(ZONE + 6, 15);
+   /* sample memory: used bar + seconds left for this recording */
+   int fb = attr_sampler.free_blocks;
+   attr_display.text(0, ZONE + 28, "mem", 1);
+   attr_display.rect(20, ZONE + 27, 76, 9, 1);
+   attr_display.fillrect(22, ZONE + 29, (240 - fb) * 72 / 240, 5, 1);
+   chsnprintf(buf, sizeof(buf), "%2ds", (int)((int64_t)fb * 16384 / (48000 * attr_sampler.rch)));
+   attr_display.text(128 - attr_display.textwidth(buf, false), ZONE + 28, buf, 1);
+}
+
+SCR_COLD(draw_wave) void draw_wave(void) {
+   int s = wave_slot, n = attr_sampler.len[s];
+   chsnprintf(buf, sizeof(buf), "SAMPLE %d  %d.%02ds", s + 1, n / 48000, (n % 48000) / 480);
+   attr_display.text(0, 0, buf, 1);
+   attr_display.text(0, 8, "recorded", 1);
+   for (int x = 0; x < 128; x++) attr_display.vline(x, 40 - wave[x], 2 * wave[x] + 1, 1);
+}
+
+/* SAMPLER: 4 x 4 slots */
+SCR_COLD(draw_sampler) void draw_sampler(void) {                                  /* PLAY (live) and SAMPLER (record/edit) */
+   int bank = attr_ctrl.last_bank;
+   bool live = attr_ctrl.program == 0;
+   title(live ? "live" : attr_ctrl.last_cc ? (attr_sampler.rec_stereo ? "REC stereo" : "REC mono") : "edit", 10);
+   int mk = attr_ctrl.marked;
+   bool toast_on = (int32_t)(attr_storage.toast_until - attr_storage.kcount) > 0;
+   if (toast_on) textn(0, 8, attr_storage.toast, 21);                 /* e.g. "kick take 7 (3/5)" */
+   else if (mk >= 0 && attr_storage.pad_name[mk][0]) {                    /* marked pad: its sample (+ take) */
+      int room = live ? 21 : 10;                                        /* SAMPLER: memory bar from x 66 */
+      char tk[8] = "";
+      if (attr_storage.take_cnt[mk] > 1) chsnprintf(tk, sizeof(tk), " %d/%d", (int)attr_storage.take_idx[mk], (int)attr_storage.take_cnt[mk]);
+      int nmax = room - 3 - (int)strlen(tk); if (nmax < 1) nmax = 1;   /* "16 " + name (cut to fit) + take */
+      chsnprintf(buf, sizeof(buf), "%-2d %.*s%s", mk + 1, nmax, attr_storage.pad_name[mk], tk);
+      attr_display.text(0, 8, buf, 1);
+   } else attr_display.text(0, 8, bank < 0 ? "pads 1-16" : (bank ? "bank B 9-16" : "bank A 1-8"), 1);
+   /* sample memory: fill bar + seconds left in the current record mode (stereo = half) */
+   int fb = attr_sampler.free_blocks;
+   if (!toast_on && !live) {
+      attr_display.rect(66, 9, 34, 6, 1);
+      attr_display.fillrect(67, 10, (240 - fb) * 32 / 240, 4, 1);
+      if (attr_sampler.pool_full && fb < 2) chsnprintf(buf, sizeof(buf), "FULL");
+      else chsnprintf(buf, sizeof(buf), "%2ds", (int)((int64_t)fb * 16384 / (48000 * (attr_sampler.rec_stereo ? 2 : 1))));
+      attr_display.text(128 - attr_display.textwidth(buf, false), 8, buf, 1);
+   }
+   for (int s = 0; s < 16; s++) {
+      int x = (s % 4) * 32, y = ZONE + (s / 4) * 12;
+      int n = attr_sampler.len[s];
+      chsnprintf(buf, sizeof(buf), "%d", s + 1);
+      attr_display.rect(x, y, 31, 11, 1);
+      attr_display.text(x + 2, y + 2, buf, 1);
+      if (n > 0) {
+         int w = 1 + (int)((int64_t)n * 9 / (48000 * 4)); if (w > 10) w = 10;           /* length bar, full at >= 4 s */
+         attr_display.fillrect(x + 15, y + 3, w, 5, 1);
+         if (attr_sampler.ch[s] == 2) { attr_display.fillrect(x + 27, y + 2, 2, 2, 1); attr_display.fillrect(x + 27, y + 6, 2, 2, 1); }
+         else attr_display.fillrect(x + 27, y + 4, 2, 2, 1);                             /* 1 dot mono, 2 dots stereo */
+      }
+      else attr_display.hline(x + 15, y + 5, 10, 1);
+      if (attr_ctrl.marked == s) attr_display.rect(x + 1, y + 1, 29, 9, 1);   /* marked (K8): double frame */
+      if (attr_sampler.playing(s)) attr_display.invert(x + 1, y + 1, 29, 9);
+   }
+}
+
+/* ONE overlay layout for every knob: title left, value right, bar, arrow = knob position, pickup hint.
+   centered = bar from the middle (pan, pitch), else from the left; mark = tick position 0..127 or -1 */
+SCR_COLD(knob_overlay) void knob_overlay(const char *title, const char *value, int val, int knob, bool caught, bool centered, int mark) {
+   int y0 = ZONE + 2, bx = 6, bw = 116, by = ZONE + 18;
+   attr_display.fillrect(0, y0, 128, 46, 0);
+   attr_display.rect(0, y0, 128, 46, 1);
+   int vl = strlen(value); if (vl > 19) vl = 19;
+   textn(4, y0 + 3, title, 19 - vl);                                 /* title + value <= 19 chars (1 char gap) */
+   attr_display.text(124 - attr_display.textwidth(value, false), y0 + 3, value, 1);
+   attr_display.rect(bx, by, bw, 9, 1);
+   int px = bx + 2 + val * (bw - 4) / 127;
+   if (centered) {
+      int cx = bx + bw / 2;
+      if (px >= cx) attr_display.fillrect(cx, by + 2, px - cx + 1, 5, 1); else attr_display.fillrect(px, by + 2, cx - px, 5, 1);
+      attr_display.vline(cx, by - 3, 3, 1);
+   } else {
+      attr_display.fillrect(bx + 2, by + 2, val * (bw - 4) / 127, 5, 1);
+      if (mark >= 0) attr_display.vline(bx + 2 + mark * (bw - 4) / 127, by - 3, 3, 1);
+   }
+   int ax = bx + 2 + knob * (bw - 4) / 127, ay = by + 10;
+   attr_display.pixel(ax, ay, 1);
+   attr_display.hline(ax - 1, ay + 1, 3, 1);
+   attr_display.hline(ax - 2, ay + 2, 5, 1);
+   attr_display.vline(ax, ay + 3, 4, 1);
+   if (!caught) attr_display.text(knob < val ? 70 : 4, ay + 8, knob < val ? "turn up >" : "< turn down", 1);
+}
+SCR_COLD(pan_text) void pan_text(char *b, int n, int v, bool follows) {   /* 3 chars: "  C" / "L64" (+ " (pad)") */
+   int pv = (v >= 63 && v <= 65) ? 0 : v - 64;
+   if (pv == 0) chsnprintf(b, n, "  C%s", follows ? " (pad)" : "");
+   else chsnprintf(b, n, "%c%2d%s", pv < 0 ? 'L' : 'R', pv < 0 ? -pv : pv, follows ? " (pad)" : "");
+}
+/* pitch, 3 chars right-aligned: "+12" / " +5" / "  0" / " -5" (chsnprintf has no '+' flag) */
+SCR_COLD(pitch_num) void pitch_num(char *b, int n, int pt) {
+   char t[6];
+   if (pt > 0) chsnprintf(t, sizeof(t), "+%d", pt); else chsnprintf(t, sizeof(t), "%d", pt);
+   chsnprintf(b, n, "%3s", t);
+}
+SCR_COLD(pitch_text) void pitch_text(char *b, int n, int pt) { char t[6]; pitch_num(t, sizeof(t), pt); chsnprintf(b, n, "%s st", t); }
+
+/* waveform overlay for a cut / slice: [st, en] solid, the rest dotted, cut lines, time of f, knob arrow */
+SCR_COLD(wave_overlay) void wave_overlay(int s, int32_t st, int32_t en, int32_t f, const char *title, int knob, bool caught) {
+   int32_t n = attr_sampler.len[s];
+   int y0 = ZONE + 2;
+   attr_display.fillrect(0, y0, 128, 46, 0);
+   attr_display.rect(0, y0, 128, 46, 1);
+   if (n <= 0) { attr_display.text(3, y0 + 2, title, 1); attr_display.text(3, y0 + 20, "(empty pad)", 1); return; }
+   if (wave_slot != s || wave_len != n) cache_wave(s);
+   char vb[16];
+   chsnprintf(vb, sizeof(vb), "%2d.%02ds", (int)(f / 48000), (int)(f % 48000 / 480));
+   textn(3, y0 + 2, title, 19 - (int)strlen(vb));
+   attr_display.text(125 - attr_display.textwidth(vb, false), y0 + 2, vb, 1);
+   int xs = 1 + (int)((int64_t)st * 126 / n), xe = 1 + (int)((int64_t)en * 126 / n), cy = y0 + 22;
+   for (int x = 1; x < 127; x++) {
+      int h = wave[x] / 2;                                           /* waveform 128 columns, +-11 px */
+      if (x >= xs && x <= xe) attr_display.vline(x, cy - h, 2 * h + 1, 1);
+      else if (x & 1) { attr_display.pixel(x, cy - h, 1); attr_display.pixel(x, cy + h, 1); }
+   }
+   attr_display.vline(xs, y0 + 10, 25, 1);                           /* cut lines */
+   attr_display.vline(xe, y0 + 10, 25, 1);
+   int ax = 1 + knob * 126 / 127, ay = y0 + 36;                      /* arrow = knob position */
+   attr_display.pixel(ax, ay, 1);
+   attr_display.hline(ax - 1, ay + 1, 3, 1);
+   attr_display.hline(ax - 2, ay + 2, 5, 1);
+   int target = 1 + (int)((int64_t)f * 126 / n);
+   if (!caught) attr_display.text(ax < target ? 70 : 4, ay + 1, ax < target ? "turn up >" : "< turn down", 1);
+}
+/* K3 / K4 in PLAY / SAMPLER: the pad's cut */
+SCR_COLD(draw_cutpop) void draw_cutpop(int s, int kind, int knob, bool live) {
+   int32_t n = attr_sampler.len[s];
+   int32_t st = live ? attr_sampler.lcut_s[s] : attr_sampler.cut_s[s];
+   int32_t en = live ? attr_sampler.lcut_e[s] : attr_sampler.cut_e[s];
+   if (en <= 0 || en > n) en = n;
+   char tb[24];
+   chsnprintf(tb, sizeof(tb), live ? "live %s %d" : "CUT %s %d", kind == 5 ? "START" : "END", s + 1);
+   wave_overlay(s, st, en, kind == 5 ? st : en, tb, knob, attr_ctrl.pop_caught);
+}
+
+/* overlays for K5/K6/K7 (bar = value, arrow = knob; bar follows once picked up) and SHIFT + K2 (library) */
+SCR_COLD(draw_knobpop) void draw_knobpop(void) {
+   int s = attr_ctrl.marked, kind = attr_ctrl.pop_kind, knob = attr_ctrl.pop_knob;
+   if (kind == 7) {                                                  /* K1: sample metronome (no pad needed) */
+      char vb[12];
+      bool on = attr_sampler.lmet_on;
+      int bpm = attr_sampler.lmet_bpm;
+      if (on) chsnprintf(vb, sizeof(vb), "%3d BPM", bpm); else chsnprintf(vb, sizeof(vb), "off");
+      knob_overlay(attr_ctrl.program == 0 ? "live METRO" : "METRONOME", vb, on ? 4 + (bpm - 60) * 123 / 127 : 0,
+                   knob, attr_ctrl.pop_caught, false, -1);
+      return;
+   }
+   if (s < 0) return;
+   bool live = attr_ctrl.program == 0;
+   int y0 = ZONE + 2;
+   if (kind == 5 || kind == 6) { draw_cutpop(s, kind, knob, live); return; }
+   if (kind == 4) {                                                  /* library list for the marked pad */
+      attr_display.fillrect(0, y0, 128, 46, 0);
+      attr_display.rect(0, y0, 128, 46, 1);                                                  /* library list for the marked pad */
+      int n = attr_storage.lib_count + 1, cur = attr_ctrl.browse_idx;
+      chsnprintf(buf, sizeof(buf), "pad %d: sample", s + 1);
+      attr_display.text(4, y0 + 2, buf, 1);
+      int top = cur - 1; if (top > n - 4) top = n - 4; if (top < 0) top = 0;
+      for (int r = 0; r < 4 && top + r < n; r++) {
+         int i = top + r, y = y0 + 12 + r * 8;
+         const char *nm = i == 0 ? "- empty -" : attr_storage.lib_name[i - 1];
+         bool now = i == 0 ? !attr_storage.pad_name[s][0] : !strcmp(nm, attr_storage.pad_name[s]);
+         chsnprintf(buf, sizeof(buf), "%s%.18s", now ? "* " : "  ", nm);
+         attr_display.text(4, y, buf, 1);
+         if (i == cur) attr_display.invert(2, y - 1, 124, 9);
+      }
+      return;
+   }
+   if (kind >= 19 && kind <= 21) {                                   /* SHIFT + K5 / K6 / K7: envelope of the pad's sample */
+      char tb[24], vb[16];
+      static const char *const en[3] = { "ATTACK", "HOLD", "DECAY" };
+      int k = kind == 19 ? attr_sampler.env_a[s] : kind == 20 ? attr_sampler.env_h[s] : attr_sampler.env_d[s];
+      int32_t f = kind == 19 ? attr_sampler.ea_f[s] : kind == 20 ? attr_sampler.eh_f[s] : attr_sampler.ed_f[s];
+      chsnprintf(tb, sizeof(tb), "%s %d", en[kind - 19], s + 1);
+      if (kind == 21 && !f) chsnprintf(vb, sizeof(vb), "off");
+      else if (f < 48000) chsnprintf(vb, sizeof(vb), "%3d ms", (int)(f / 48));
+      else chsnprintf(vb, sizeof(vb), "%d.%02d s", (int)(f / 48000), (int)(f % 48000 / 480));
+      knob_overlay(tb, vb, k, knob, attr_ctrl.pop_caught, false, -1);
+      return;
+   }
+   int vk = live ? attr_sampler.lvol_k[s] : attr_sampler.vol_k[s];
+   int pk = live ? attr_sampler.lpan_k[s] : attr_sampler.pan_k[s];
+   int pt = live ? attr_sampler.lpitch_k[s] : attr_sampler.pitch_k[s];
+   char tb[24], vb[16];
+   static const char *const names[4] = { "", "VOLUME", "PAN", "PITCH" };
+   chsnprintf(tb, sizeof(tb), "%s%s %d", live ? "live " : "", names[kind], s + 1);
+   if (kind == 1) { chsnprintf(vb, sizeof(vb), "%3d%%", (int)(attr_sampler.vol_gain(vk) * 100.0f + 0.5f)); knob_overlay(tb, vb, vk, knob, attr_ctrl.pop_caught, false, 102); }
+   else if (kind == 2) { pan_text(vb, sizeof(vb), pk, false); knob_overlay(tb, vb, pk, knob, attr_ctrl.pop_caught, true, -1); }
+   else { pitch_text(vb, sizeof(vb), pt); knob_overlay(tb, vb, (pt + 12) * 127 / 24, knob, attr_ctrl.pop_caught, true, -1); }
+}
+
+/* K1 in the groove programs: tempo */
+SCR_COLD(draw_tempopop) void draw_tempopop(void) {
+   char vb[16];
+   chsnprintf(vb, sizeof(vb), "%3d BPM", (int)attr_seq.bpm);
+   knob_overlay(attr_seq.live_mode ? "live TEMPO" : "TEMPO", vb, attr_seq.bpm - 60, attr_seq.pop_knob, attr_seq.pop_caught, false, -1);
+}
+
+/* envelope time, short: "12ms" / "1.5s" */
+SCR_COLD(env_time) void env_time(char *b, int n, int32_t f) {
+   if (f < 48000) chsnprintf(b, n, "%3dms", (int)(f / 48)); else chsnprintf(b, n, "%2d.%ds", (int)(f / 48000), (int)(f % 48000 / 4800));
+}
+/* ENVELOPE (subpage of SAMPLER: PROG CHANGE + A2 again): the marked pad's envelope as a curve */
+SCR_COLD(draw_env) void draw_env(void) {
+   int s = attr_ctrl.marked;
+   if (s < 0) { title("pad ?"); attr_display.text(0, 8, "hit a pad or turn K8", 1); return; }
+   chsnprintf(buf, sizeof(buf), "pad %-2d", s + 1);
+   title(buf, 6);
+   int32_t A = attr_sampler.ea_f[s], H = attr_sampler.eh_f[s], D = attr_sampler.ed_f[s];
+   char ta[8], th[8], td[8];
+   env_time(ta, sizeof(ta), A); env_time(th, sizeof(th), H);
+   if (D) env_time(td, sizeof(td), D); else chsnprintf(td, sizeof(td), "  off");
+   chsnprintf(buf, sizeof(buf), "A%s H%s D%s", ta, th, td);
+   attr_display.text(0, 8, buf, 1);
+   int32_t total = D ? A + H + D : (A + H) * 4 / 3 + 4800;            /* decay off: the level stays up to the right edge */
+   int base = 61, top = 26, py = base;
+   attr_display.hline(0, base + 1, 128, 1);
+   for (int x = 0; x < 128; x++) {
+      int32_t t = (int32_t)((int64_t)x * total / 127);
+      int y = base - (int)(attr_sampler.env_at(s, t) * (float)(base - top));
+      if (x == 0 && A == 0) py = y;
+      if (y < py) attr_display.vline(x, y, py - y + 1, 1); else attr_display.vline(x, py, y - py + 1, 1);
+      py = y;
+   }
+   int xa = (int)((int64_t)A * 127 / total), xh = (int)((int64_t)(A + H) * 127 / total);
+   for (int y = top; y < base; y += 3) { attr_display.pixel(xa, y, 1); if (D) attr_display.pixel(xh, y, 1); }   /* stage borders */
+   attr_display.text(xa > 8 ? xa / 2 - 2 : 0, ZONE + 1, "A", 1);
+   if (xh - xa > 8) attr_display.text((xa + xh) / 2 - 2, ZONE + 1, "H", 1);
+   if (D) attr_display.text((xh + 127) / 2 - 2, ZONE + 1, "D", 1); else attr_display.text(98, ZONE + 1, "> end", 1);
+   int pk = attr_ctrl.pop_kind;
+   if (pk >= 19 && pk <= 21 && !attr_ctrl.pop_caught && attr_ctrl.ktick - attr_ctrl.pop_at < 2 * 3000) {   /* pickup hint */
+      int val = pk == 19 ? attr_sampler.env_a[s] : pk == 20 ? attr_sampler.env_h[s] : attr_sampler.env_d[s];
+      bool up = attr_ctrl.pop_knob < val;
+      attr_display.fillrect(up ? 70 : 2, base - 10, 58, 9, 0);
+      attr_display.text(up ? 72 : 4, base - 9, up ? "turn up >" : "< turn down", 1);
+   }
+   if (attr_sampler.playing(s)) attr_display.invert(0, 0, 128, 8);
+}
+
+/* players: holding sustain -> 3 s bar, then "performance reset" */
+SCR_COLD(draw_resetbar) void draw_resetbar(void) {
+   int y0 = ZONE + 10;
+   attr_display.fillrect(8, y0, 112, 26, 0);
+   attr_display.rect(8, y0, 112, 26, 1);
+   if (attr_ctrl.reset_done) { attr_display.text(16, y0 + 9, "performance reset", 1); return; }
+   attr_display.text(17, y0 + 3, "hold: reset perf", 1);
+   uint32_t held = attr_ctrl.ktick - attr_ctrl.shift_at;
+   int w = (int)(held * 100 / (3 * 3000)); if (w > 100) w = 100;
+   attr_display.rect(14, y0 + 14, 100, 7, 1);
+   attr_display.fillrect(14, y0 + 14, w, 7, 1);
+}
+
+/* SETTINGS (B8) */
+SCR_COLD(draw_settings) void draw_settings(void) {
+   title("8/4 5/1 K8");
+   attr_display.text(0, 8, "select   +/-   value", 1);
+   static const char *const names[8] = { "rec threshold", "monitor level", "metronome vol", "MIDI thru", "rec default", "output", "master volume", "count-in" };
+   int cur = attr_ctrl.set_cur, top = cur - 2;                       /* 5 rows visible */
+   if (top > 8 - 5) top = 8 - 5;
+   if (top < 0) top = 0;
+   for (int r = 0; r < 5; r++) {
+      int i = top + r, y = ZONE + 2 + r * 9, v = attr_ctrl.set_get(i);
+      attr_display.text(2, y, names[i], 1);
+      if (i == 4) chsnprintf(buf, sizeof(buf), v ? "stereo" : "mono");
+      else if (i == 5) chsnprintf(buf, sizeof(buf), v ? "mono" : "stereo");
+      else if (i == 6) chsnprintf(buf, sizeof(buf), "%3d%%", v * v * 100 / (127 * 127));
+      else if (i == 7) chsnprintf(buf, sizeof(buf), "%d bar", 1 << v);
+      else if (i == 3) chsnprintf(buf, sizeof(buf), v ? "on" : "off");
+      else if (i == 0) chsnprintf(buf, sizeof(buf), "%3d dB", v);
+      else if (i == 1) chsnprintf(buf, sizeof(buf), "%3d%%", v);
+      else chsnprintf(buf, sizeof(buf), "%3d", v);
+      attr_display.text(126 - attr_display.textwidth(buf, false), y, buf, 1);
+      if (i == attr_ctrl.set_cur) attr_display.invert(0, y - 1, 128, 9);
+   }
+}
+
+/* groove start setting as text, always 7 chars */
+SCR_COLD(launch_text) void launch_text(char *b, int n, int g) {
+   int v = attr_groove.launch[g];
+   if (v <= 0) chsnprintf(b, n, "   beat");
+   else chsnprintf(b, n, "%c%2d bar", v >= 6 ? 'r' : ' ', (int)attr_groove.launch_bars(g));   /* r = one round */
+}
+/* grid (steps per quarter note) as text */
+const char *grid_name(int gr, bool brief) {
+   switch (gr) {
+      case 2:  return brief ? "8" : "8ths";
+      case 3:  return brief ? "8t" : "8th triplets";
+      case 4:  return brief ? "16" : "16ths";
+      case 6:  return brief ? "16t" : "16th triplets";
+      case 8:  return brief ? "32" : "32nds";
+      default: return brief ? "32t" : "32nd triplets";
+   }
+}
+/* meter + grid as text, always 9 chars: " 3/4  16t" */
+SCR_COLD(meter_text) void meter_text(char *b, int n, int g) {
+   chsnprintf(b, n, "%2d/%-2d %-3s", (int)attr_groove.beats[g], (int)attr_groove.unit[g], grid_name(attr_groove.grid[g], true));
+}
+/* the picture shared by GROOVE REC and GROOVE EDIT: nwin steps of groove g from step first, cw pixels per step;
+   16 rows = pads 1..16 (3 px each); a dotted line on every beat, a solid one on every bar */
+SCR_COLD(groove_view) void groove_view(int g, int first, int nwin, int cw) {
+   int gr = attr_groove.sbeat(g), spb = attr_groove.spb(g), total = attr_groove.steps(g);   /* gr = steps per beat */
+   for (int i = 0; i < nwin; i++) {
+      int s = first + i, x = i * cw;
+      if (s >= total) break;
+      if (s % spb == 0) attr_display.vline(x, ZONE, 48, 1);                        /* bar */
+      else if (s % gr == 0) for (int y = ZONE; y < 64; y += 2) attr_display.pixel(x, y, 1);   /* beat */
+      const uint8_t *c = attr_groove.cell(g, s);
+      for (int p = 0; p < 16; p++) if (c[p]) attr_display.fillrect(x + 1, ZONE + p * 3, cw > 2 ? cw - 1 : 1, 2, 1);
+   }
+}
+/* window of the shared picture: 2 bars if they fit, else 1; returns steps shown, *cw = pixels per step */
+SCR_COLD(groove_win) int groove_win(int g, int *cw) {
+   int spb = attr_groove.spb(g);
+   int nwin = 2 * spb <= 32 && attr_groove.bars[g] > 1 ? 2 * spb : spb <= 64 ? spb : 64;   /* dense bars: 64 steps at a time */
+   *cw = 128 / nwin; if (*cw > 8) *cw = 8;
+   return nwin;
+}
+/* GROOVE REC (pad6-1): the bar(s) of the selected groove around the playhead */
+SCR_COLD(draw_grec) void draw_grec(void) {
+   int g = attr_groove.sel, st = attr_groove.state, nb = attr_groove.bars[g], step = attr_groove.step;
+   int gr = attr_groove.sbeat(g), spb = attr_groove.spb(g), total = attr_groove.steps(g);   /* gr = steps per beat */
+   char mt[12];
+   meter_text(mt, sizeof(mt), g);
+   chsnprintf(buf, sizeof(buf), "grv%2d %-5s", g + 1, st == 1 ? "count" : st == 2 ? "REC" : st == 3 ? "play" : attr_groove.hits[g] ? "stop" : "empty");
+   title(buf, 11);
+   if (st) {                                                                       /* beat light: on for the first half of every beat */
+      int el = st == 1 ? spb * attr_groove.cfg_countbars - attr_groove.countin : step;   /* steps since the bar started */
+      if (gr < 2 ? (kcount / 300) & 1 : (el % gr) * 2 < gr) {
+         if (el % spb < gr) attr_display.fillrect(38, 0, 7, 7, 1);                 /* beat 1: big */
+         else attr_display.fillrect(39, 1, 5, 5, 1);
+      }
+   }
+   /* "120  4/4  16  3.2 " : tempo, meter, grid, then bar.beat / count-in / length -- every field fixed width */
+   char pos[8];
+   if (st == 1) chsnprintf(pos, sizeof(pos), "cnt%2d", (int)(attr_groove.countin + gr - 1) / gr);
+   else if (st >= 2) chsnprintf(pos, sizeof(pos), "%2d.%-2d", step / spb + 1, (step % spb) / gr + 1);
+   else chsnprintf(pos, sizeof(pos), "%2d bar", nb);
+   chsnprintf(buf, sizeof(buf), "%3d %s %s", (int)attr_seq.bpm, mt, pos);
+   attr_display.text(0, 8, buf, 1);
+   if (st >= 2) attr_display.hline(0, 15, (step + 1) * 128 / total, 1);                  /* fill bar: position in the whole groove */
+   int cw, nwin = groove_win(g, &cw);
+   int first = st >= 2 ? (step / nwin) * nwin : 0;
+   groove_view(g, first, nwin, cw);
+   if (st >= 2) attr_display.invert((step - first) * cw + 1, ZONE, cw > 2 ? cw - 1 : 1, 48);   /* playhead */
+   int pk = attr_ctrl.pop_kind;
+   if (((pk >= 8 && pk <= 12) || pk == 23) && attr_ctrl.ktick - attr_ctrl.pop_at < 2 * 3000) {
+      char vb[16];
+      int knob = attr_ctrl.pop_knob; bool ok = attr_ctrl.pop_caught;
+      switch (pk) {
+         case 8: chsnprintf(vb, sizeof(vb), "%2d bar", nb); knob_overlay("LENGTH", vb, attr_ctrl.bars_index(nb) * 128 / 5 + 12, knob, ok, false, -1); break;
+         case 9: launch_text(vb, sizeof(vb), g); knob_overlay("START", vb, attr_groove.launch[g] * 128 / 7 + 9, knob, ok, false, -1); break;
+         case 10: chsnprintf(vb, sizeof(vb), "%2d/%-2d", (int)attr_groove.beats[g], (int)attr_groove.unit[g]); knob_overlay("BEATS PER BAR", vb, (attr_groove.beats[g] - 2) * 128 / 15 + 4, knob, ok, false, -1); break;
+         case 11: knob_overlay("GRID", grid_name(attr_groove.grid[g], false), attr_ctrl.grid_knob(attr_groove.unit[g], attr_groove.grid[g]), knob, ok, false, -1); break;
+         case 23: chsnprintf(vb, sizeof(vb), "1/%-2d", (int)attr_groove.unit[g]); knob_overlay("BEAT UNIT", vb, attr_ctrl.unit_index(attr_groove.unit[g]) * 128 / 3 + 21, knob, ok, false, -1); break;
+         default: knob_overlay("METER + GRID", "locked", 0, knob, true, false, -1);   /* the groove has hits */
+                  attr_display.text(4, ZONE + 38, "clear groove first", 1); break;
+      }
+   }
+   int hp = attr_ctrl.hold_pad;                                      /* a white key is held: 3 s bar, then that pad's hits are gone */
+   bool done = attr_ctrl.cleared_at && attr_ctrl.ktick - attr_ctrl.cleared_at < 3 * 1500;
+   if (hp >= 0 || done) {
+      int y0 = ZONE + 10;
+      attr_display.fillrect(4, y0, 120, 26, 0);
+      attr_display.rect(4, y0, 120, 26, 1);
+      if (hp < 0) { chsnprintf(buf, sizeof(buf), "pad %d cleared", (int)attr_ctrl.cleared_pad + 1); attr_display.text(22, y0 + 9, buf, 1); return; }
+      chsnprintf(buf, sizeof(buf), "clear pad %d hits", hp + 1);
+      attr_display.text(10, y0 + 3, buf, 1);
+      int w = (int)((attr_ctrl.ktick - attr_ctrl.hold_at) * 108 / (3 * 3000)); if (w > 108) w = 108;
+      attr_display.rect(10, y0 + 14, 108, 7, 1);
+      attr_display.fillrect(10, y0 + 14, w, 7, 1);
+   }
+}
+/* GROOVE EDIT (pad6-2): the same picture around the cursor; box = the cursor step, blinking cell = the selected pad */
+SCR_COLD(draw_gedit) void draw_gedit(void) {
+   int g = attr_groove.sel, cur = attr_groove.cur, pd = attr_groove.epad, st = attr_groove.state, step = attr_groove.step;
+   int n = attr_groove.spb(g), total = attr_groove.steps(g);
+   if (cur >= total) cur = 0;
+   chsnprintf(buf, sizeof(buf), "G%-2d pad %-2d", g + 1, pd + 1);
+   title(buf, 10);
+   int v = attr_groove.cell(g, cur)[pd] & 0x7F, pt, pn, ss, se;
+   attr_groove.get_par(g, cur, pd, &pt, &pn, &ss, &se);
+   /* "B1  s1   v100 L64 +12": bar, step, velocity, pan, pitch -- fixed columns */
+   if (!v) chsnprintf(buf, sizeof(buf), "B%-2d s%-3d off pad=on", cur / n + 1, cur % n + 1);
+   else {
+      char pb[8];
+      if (pn == 0xFF) chsnprintf(pb, sizeof(pb), "pad"); else pan_text(pb, sizeof(pb), pn, false);
+      char pp[6]; pitch_num(pp, sizeof(pp), pt);
+      chsnprintf(buf, sizeof(buf), "B%-2d s%-3d v%-3d %3s %s", cur / n + 1, cur % n + 1, v, pb, pp);
+   }
+   attr_display.text(0, 8, buf, 1);
+   int cw, nwin = groove_win(g, &cw);
+   int first = (cur / nwin) * nwin;
+   groove_view(g, first, nwin, cw);
+   if (st >= 2 && step >= first && step < first + nwin) attr_display.invert((step - first) * cw + 1, ZONE, cw > 2 ? cw - 1 : 1, 48);   /* playhead */
+   int cx = (cur - first) * cw;
+   attr_display.rect(cx, ZONE, cw + 1, 48, 1);                                     /* box around the whole cursor step */
+   if (attr_seq.blink_on()) attr_display.fillrect(cx + 1, ZONE + pd * 3, cw > 2 ? cw - 1 : 1, 2, 2);   /* the selected pad's cell */
+   int pk = attr_ctrl.pop_kind, knob = attr_ctrl.pop_knob;
+   if (pk < 8 || attr_ctrl.ktick - attr_ctrl.pop_at >= 2 * 3000) return;
+   bool ok = attr_ctrl.pop_caught;
+   char tb2[24], vb[16];
+   static const char *const names[6] = { "VOLUME", "PAN", "PITCH", "SLICE START", "SLICE END", "" };
+   if (pk >= 13 && pk <= 18) chsnprintf(tb2, sizeof(tb2), "%s", names[pk - 13]);   /* bar + step: line 2 above the overlay */
+   switch (pk) {
+      case 8: { int nb = attr_groove.bars[g]; chsnprintf(vb, sizeof(vb), "%2d bar", nb); knob_overlay("LENGTH", vb, attr_ctrl.bars_index(nb) * 128 / 5 + 12, knob, ok, false, -1); } break;
+      case 13: chsnprintf(vb, sizeof(vb), "%3d", v); knob_overlay(tb2, vb, v, knob, ok, false, -1); break;
+      case 14: { int pv = pn == 0xFF ? attr_sampler.lpan_k[pd] : pn; pan_text(vb, sizeof(vb), pv, pn == 0xFF); knob_overlay(tb2, vb, pv, knob, ok, true, -1); } break;
+      case 15: pitch_text(vb, sizeof(vb), pt); knob_overlay(tb2, vb, (pt + 12) * 127 / 24, knob, ok, true, -1); break;
+      case 16: case 17: {                                            /* slice on the pad's waveform */
+         int32_t len = attr_sampler.len[pd];
+         int32_t fs = ss == 0xFF ? attr_sampler.play_start(pd) : (int32_t)((int64_t)ss * len / 127);
+         int32_t fe = se == 0xFF ? attr_sampler.play_end(pd) : (int32_t)((int64_t)se * len / 127);
+         wave_overlay(pd, fs, fe, pk == 16 ? fs : fe, tb2, knob, ok);
+      } break;
+      case 18: knob_overlay(tb2, "off - pad=on", 0, knob, true, false, -1); break;
+   }
+}
+
+/* GROOVES (pad5-1): 4 x 4 grooves, fill bar = position in the loop */
+SCR_COLD(draw_grooves) void draw_grooves(void) {
+   char lt[16];
+   int mk = attr_ctrl.gmark;
+   launch_text(lt, sizeof(lt), mk);
+   chsnprintf(buf, sizeof(buf), "%2d: %s", mk + 1, lt);               /* marked groove + its start, 11 chars */
+   title(buf, 11);
+   bool run = attr_groove.prun;
+   int ck = attr_groove.clock, q = attr_groove.quantum(mk), beat = ck / attr_groove.tbeat(mk), bt = attr_groove.beats[mk];
+   char mt[12];
+   meter_text(mt, sizeof(mt), mk);
+   /* "120*  4/4  16  12.3 ": tempo (* = not saved), meter, grid, bar.beat -- fixed columns, 21 chars */
+   char pos[8];
+   if (run) chsnprintf(pos, sizeof(pos), "%3d.%-2d", beat / bt % 1000 + 1, beat % bt + 1); else chsnprintf(pos, sizeof(pos), "pad=go");
+   chsnprintf(buf, sizeof(buf), "%3d%c %s %s", (int)attr_seq.bpm, attr_seq.bpm != attr_seq.bpm_s ? '*' : ' ', mt, pos);
+   attr_display.text(0, 8, buf, 1);
+   if (run) {                                                        /* beat light (no sound): on for the first half of every beat */
+      int tb = attr_groove.tbeat(mk);
+      if ((ck % tb) * 2 < tb) {
+         if (beat % bt == 0) attr_display.fillrect(50, 0, 7, 7, 1);    /* beat 1 of the marked groove's bar: big */
+         else attr_display.fillrect(51, 1, 5, 5, 1);
+      }
+   }
+   if (run) attr_display.hline(0, 15, 1 + (ck % q) * 127 / q, 1);   /* fill line to the marked groove's next launch point */
+   uint32_t on = attr_groove.on, wait = attr_groove.arm_on | attr_groove.arm_off;
+   bool blink = (kcount / 600) & 1;
+   for (int g = 0; g < 16; g++) {
+      int x = (g % 4) * 32, y = ZONE + (g / 4) * 12;
+      chsnprintf(buf, sizeof(buf), "%d", g + 1);
+      attr_display.rect(x, y, 31, 11, 1);
+      attr_display.text(x + 2, y + 2, buf, 1);
+      if (attr_groove.hits[g]) {
+         attr_display.rect(x + 14, y + 3, 15, 5, 1);                  /* fill bar: start ... end of the groove */
+         if (on & (1u << g)) attr_display.fillrect(x + 14, y + 3, 1 + (attr_groove.pstep[g] + 1) * 14 / attr_groove.steps(g), 5, 1);
+      } else attr_display.hline(x + 16, y + 5, 10, 1);
+      if (g == mk) attr_display.rect(x + 1, y + 1, 29, 9, 1);                          /* marked: double frame */
+      if ((wait & (1u << g)) && blink) attr_display.invert(x + 1, y + 1, 29, 9);       /* waiting for its launch point */
+   }
+   if (attr_ctrl.pop_kind == 9 && attr_ctrl.ktick - attr_ctrl.pop_at < 2 * 3000)
+   { chsnprintf(buf, sizeof(buf), "START grv %d", mk + 1); knob_overlay(buf, lt, attr_groove.launch[mk] * 128 / 7 + 9, attr_ctrl.pop_knob, attr_ctrl.pop_caught, false, -1); }
+}
+
+/* SAMPLE BANK (kind 0) / PERFORMANCE (1) / GROOVE BANK (2): 4 x 4 slots. corner = exists on the card, inverted = in use */
+SCR_COLD(draw_bank) void draw_bank(int kind) {
+   static const char pre[4] = "SPG";
+   int now = kind == 0 ? attr_storage.cur_s : kind == 1 ? attr_storage.cur : attr_storage.cur_g;
+   uint32_t ex = kind == 0 ? attr_storage.exists_s : kind == 1 ? attr_storage.exists : attr_storage.exists_g;
+   bool same = attr_storage.cur_s == attr_storage.perf_s && attr_storage.cur_g == attr_storage.perf_g;   /* the performance's own banks are in use */
+   if (kind == 1) chsnprintf(buf, sizeof(buf), "P%-2d%c S%-2d G%-2d", now + 1, same ? ' ' : '*', (int)attr_storage.cur_s + 1, (int)attr_storage.cur_g + 1);
+   else chsnprintf(buf, sizeof(buf), "%c%-2d", pre[kind], now + 1);
+   title(buf, kind == 1 ? 12 : 3);
+   if (attr_storage.busy && (attr_storage.job == 'L' || attr_storage.job == 'S')) {
+      chsnprintf(buf, sizeof(buf), "%s %3d/%d", attr_storage.job == 'L' ? "loading" : "saving",
+                 (int)attr_storage.prog_done, (int)attr_storage.prog_total);
+      attr_display.text(0, 8, buf, 1);
+   } else attr_display.text(0, 8, "pad=load  CC=save as", 1);
+   for (int n = 0; n < 16; n++) {
+      int x = (n % 4) * 32, y = ZONE + (n / 4) * 12;
+      chsnprintf(buf, sizeof(buf), "%c%d", pre[kind], n + 1);
+      attr_display.rect(x, y, 31, 11, 1);
+      attr_display.text(x + 3, y + 2, buf, 1);
+      if (ex & (1u << n)) attr_display.fillrect(x + 25, y + 2, 4, 4, 1);
+      if (n == now && (kind != 1 || same)) attr_display.invert(x + 1, y + 1, 29, 9);
+      else if (n == now) attr_display.rect(x + 1, y + 1, 29, 9, 1);   /* performance with another bank loaded since: frame only */
+   }
+}
+/* PERFORM SETUP (A4 again): the current performance's sample bank (note pad), groove bank (CC pad) and tempo (K1) */
+SCR_COLD(draw_perfsetup) void draw_perfsetup(void) {
+   int sb = attr_storage.cur_s, gb = attr_storage.cur_g;
+   chsnprintf(buf, sizeof(buf), "P%-2d %3dbpm", (int)attr_storage.cur + 1, (int)attr_seq.bpm);   /* the performance + its tempo */
+   title(buf, 10);
+   if (attr_storage.busy && attr_storage.job == 'L') chsnprintf(buf, sizeof(buf), "loading %3d/%d", (int)attr_storage.prog_done, (int)attr_storage.prog_total);
+   else chsnprintf(buf, sizeof(buf), "S%-2d + G%-2d", sb + 1, gb + 1);   /* its sample bank + groove bank */
+   attr_display.text(0, 8, buf, 1);
+   if (!(attr_storage.busy && attr_storage.job == 'L')) attr_display.text(128 - 10 * 6, 8, "pad=S CC=G", 1);   /* no room while loading */
+   uint32_t es = attr_storage.exists_s, eg = attr_storage.exists_g;
+   for (int n = 0; n < 16; n++) {
+      int x = (n % 4) * 32, y = ZONE + (n / 4) * 12;
+      chsnprintf(buf, sizeof(buf), "%d", n + 1);
+      attr_display.rect(x, y, 31, 11, 1);
+      attr_display.text(x + 2, y + 2, buf, 1);
+      if (es & (1u << n)) attr_display.pixel(x + 19, y + 9, 1);        /* dots: a sample bank / groove bank with this number exists */
+      if (eg & (1u << n)) attr_display.pixel(x + 26, y + 9, 1);
+      if (n == sb) { attr_display.text(x + 17, y + 2, "S", 1); attr_display.invert(x + 16, y + 1, 7, 9); }   /* in use */
+      if (n == gb) { attr_display.text(x + 24, y + 2, "G", 1); attr_display.invert(x + 23, y + 1, 7, 9); }
+   }
+   if (attr_seq.pop_kind && attr_seq.kcount - attr_seq.pop_at < 2 * 3000) draw_tempopop();
+}
+SCR_COLD(draw_empty) void draw_empty(void) {
+   title(0);
+   attr_display.text(0, 8, "(empty program)", 1);
+   attr_display.text(4, ZONE + 4, "1 PLAY    2 SAMPLER", 1);
+   attr_display.text(4, ZONE + 14, "3 BANKS   4 PERFORM", 1);
+   attr_display.text(4, ZONE + 24, "5 GROOVES 6 G-REC", 1);
+   attr_display.text(4, ZONE + 34, "same pad = next page", 1);
+}
+
+/* SD card status (smp/sd check): shown after start and while it needs a decision */
+SCR_COLD(draw_sd) void draw_sd(void) {
+   int st = attr_sd.state;
+   attr_display.text(0, 0, "sampoloti v@VERSION@", 1);             /* version: filled in by tools/build_patch.py */
+   switch (st) {
+      case 0:
+         attr_display.text(0, 8, "SD checking...", 1);
+         attr_display.textbig(10, ZONE + 8, "sampoloti", 1);
+         break;
+      case 1: case 6:
+         {  /* max 21 chars: "formatted FAT32 476GB" */
+            int mb = attr_sd.freemb; char sz[10];
+            if (mb >= 10000) chsnprintf(sz, sizeof(sz), "%dGB", mb / 1024); else chsnprintf(sz, sizeof(sz), "%dMB", mb);
+            chsnprintf(buf, sizeof(buf), "%s %s %s", st == 6 ? "formatted" : "SD OK", attr_sd.fstype == 3 ? "FAT32" : "FAT", sz);
+         }
+         attr_display.text(0, 8, buf, 1);
+         attr_display.textbig(10, ZONE + 8, "sampoloti", 1);
+         attr_display.text(10, ZONE + 30, "v@VERSION@", 1);
+         break;
+      case 2:
+         attr_display.text(0, 8, "SD: no card", 1);
+         attr_display.text(0, ZONE - 2, "insert a FAT32 card", 1);
+         attr_display.text(0, ZONE + 10, "samples stay in RAM", 1);
+         attr_display.text(0, ZONE + 20, "only (lost at power", 1);
+         attr_display.text(0, ZONE + 30, "off)", 1);
+         break;
+      case 3:
+         chsnprintf(buf, sizeof(buf), "no FAT (err %d)", (int)attr_sd.err);
+         attr_display.text(0, 8, buf, 1);
+         attr_display.text(0, ZONE + 2, "exFAT or unformatted?", 1);
+         attr_display.text(0, ZONE + 14, "HOLD S2 3s = FORMAT", 1);
+         attr_display.invert(0, ZONE + 13, 128, 9);
+         attr_display.text(0, ZONE + 25, "!! ERASES ALL DATA !!", 1);
+         attr_display.text(0, ZONE + 37, "short press = ignore", 1);
+         break;
+      case 4: {
+         int h = attr_sd.hold, tot = 3 * 3000;
+         int left = (tot - h) * 10 / 3000; if (left < 0) left = 0;
+         chsnprintf(buf, sizeof(buf), "formatting in %d.%ds", left / 10, left % 10);
+         attr_display.text(0, 8, buf, 1);
+         attr_display.rect(0, ZONE + 6, 128, 12, 1);
+         attr_display.fillrect(2, ZONE + 8, h * 124 / tot, 8, 1);
+         attr_display.text(0, ZONE + 26, "release S2 = cancel", 1);
+         break;
+      }
+      case 5:
+         attr_display.text(0, 8, "do not remove card", 1);
+         for (int i = 0; i < 8; i++) if (((kcount / 600) & 7) == (uint32_t)i) attr_display.fillrect(8 + i * 14, ZONE + 16, 10, 10, 1);
+            else attr_display.rect(8 + i * 14, ZONE + 16, 10, 10, 1);
+         break;
+      case 7:
+         chsnprintf(buf, sizeof(buf), "error %d", (int)attr_sd.err);
+         attr_display.text(0, 8, buf, 1);
+         attr_display.text(0, ZONE + 4, "try formatting it on", 1);
+         attr_display.text(0, ZONE + 14, "a PC (FAT32)", 1);
+         break;
+   }
+}
+
+SCR_COLD(draw) void draw(void) {
+   if (attr_sd.show) { draw_sd(); return; }
+   uint32_t rc = attr_sampler.rec_count;
+   if (rc != seen_rec_count) {
+      seen_rec_count = rc;
+      if (attr_sampler.last_rec >= 0) { cache_wave(attr_sampler.last_rec); wave_until = kcount + 3 * 3000; }
+   }
+   if (attr_sampler.rec_slot >= 0) { draw_rec(); return; }
+   if ((int32_t)(wave_until - kcount) > 0) { draw_wave(); return; }
+   switch (attr_ctrl.program) {
+      case 0: case 1:
+         if (attr_ctrl.program == 1 && attr_ctrl.page) { draw_env(); break; }   /* SAMPLER subpage: ENVELOPE */
+         draw_sampler();
+         if (attr_ctrl.pop_kind && (attr_ctrl.browsing || attr_ctrl.ktick - attr_ctrl.pop_at < 2 * 3000)) draw_knobpop();
+         break;
+      case 2: draw_bank(attr_ctrl.page ? 2 : 0); break;               /* pad3: sample bank / groove bank */
+      case 3: if (attr_ctrl.page) draw_perfsetup(); else draw_bank(1); break;   /* pad4: performance / setup */
+      case 4:                                                         /* pad5: groove player */
+         draw_grooves();
+         if (attr_seq.pop_kind && attr_seq.kcount - attr_seq.pop_at < 2 * 3000) draw_tempopop();
+         break;
+      case 5:                                                         /* pad6: groove recorder / editor */
+         if (attr_ctrl.page) draw_gedit(); else draw_grec();
+         if (attr_seq.pop_kind && attr_seq.kcount - attr_seq.pop_at < 2 * 3000) draw_tempopop();
+         break;
+      case 15: draw_settings();  break;
+      default: draw_empty();     break;
+   }
+   if (attr_ctrl.pop_kind == 22 && attr_ctrl.ktick - attr_ctrl.pop_at < 2 * 3000) {   /* SHIFT + K8, every program: master volume */
+      int v = attr_sampler.cfg_master;
+      chsnprintf(buf, sizeof(buf), "%d%%", v * v * 100 / (127 * 127));
+      knob_overlay("MASTER VOLUME", buf, v, attr_ctrl.pop_knob, attr_ctrl.pop_caught, false, -1);
+   }
+   if (attr_ctrl.panic_at && attr_ctrl.ktick - attr_ctrl.panic_at < 3 * 1500) {   /* S2 = panic: message for 1.5 s */
+      attr_display.fillrect(8, ZONE + 10, 112, 26, 0);
+      attr_display.rect(8, ZONE + 10, 112, 26, 1);
+      attr_display.text(26, ZONE + 15, "PANIC (S2)", 1);
+      attr_display.text(20, ZONE + 25, "all stopped", 1);
+   }
+   /* players: sustain held (no pad) -> reset bar; after the reset a short message */
+   bool pl = attr_ctrl.player();
+   if (pl && ((attr_ctrl.shift && !attr_ctrl.reset_done && attr_ctrl.ktick - attr_ctrl.shift_at > 600 && !attr_ctrl.shift_used)
+              || (attr_ctrl.reset_done && attr_ctrl.ktick - attr_ctrl.reset_at < 2 * 3000))) draw_resetbar();
+}
+static void drawStatic(void *ctx) { ((attr_parent *)ctx)->draw(); }
+]]></code.declaration>
+      <code.init><![CDATA[
+kcount = 0; registered = false; last_sig = 0;
+seen_rec_count = 0; wave_until = 0; wave_slot = -1; wave_len = -1;
+for (int x = 0; x < 128; x++) wave[x] = 0;
+]]></code.init>
+      <code.krate><![CDATA[
+kcount++;
+if (!registered) { registered = true; attr_display.setDrawer(&drawStatic, this, 25); }
+/* beat light / playhead: redraw right at the edge instead of up to one frame late */
+uint32_t sig = 0;
+if (attr_ctrl.program == 4 && attr_groove.prun) {
+   int tb = attr_groove.tbeat(attr_ctrl.gmark), ck = attr_groove.clock;
+   sig = 1 + (uint32_t)(ck / tb) * 2 + ((ck % tb) * 2 < tb);
+} else if (attr_ctrl.program == 5 && attr_groove.state) {
+   sig = ((uint32_t)attr_groove.state << 28) ^ ((uint32_t)attr_groove.step << 12) ^ (uint32_t)attr_groove.countin;
+}
+if (sig != last_sig) { last_sig = sig; attr_display.requestRedraw(); }
+]]></code.krate>
+   </obj.normal>
+</objdefs>

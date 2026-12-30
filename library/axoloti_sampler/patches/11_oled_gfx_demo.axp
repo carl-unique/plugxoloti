@@ -1,0 +1,526 @@
+<patch-1.0 appVersion="1.1.0">
+   <comment type="patch/comment" x="14" y="14" text="Own graphics driver smp/oled gfx + 6 demo screens (title, pong, sequencer, waveform, recording, browser), 5 s each."/>
+   <comment type="patch/comment" x="14" y="28" text="Drawing runs in the display thread at 10 fps, only changed bytes are sent. Watch fps / bytes / drawus on the driver."/>
+   <obj type="gpio/i2c/config" uuid="b095a33e56de5fcd23740a7d983bc0bafb315d81" name="i2c" x="14" y="84">
+      <params/>
+      <attribs/>
+   </obj>
+   <patchobj type="patch/object" uuid="ef0f7ccf-8e55-4d17-ba8f-24c7c45c1cac" name="oled" x="14" y="154">
+      <params/>
+      <attribs>
+         <combo attributeName="type" selection="SSD1306"/>
+         <combo attributeName="address" selection="0x3C"/>
+      </attribs>
+      <object id="patch/object" uuid="ef0f7ccf-8e55-4d17-ba8f-24c7c45c1cac">
+      <sDescription>Low-CPU graphics driver for a 128x64 I2C OLED (SSD1306 / SH1106) on PB8 (SCL) / PB9 (SDA).
+Needs exactly one gpio/i2c/config in the patch.
+
+CPU saving:
+- ALL drawing runs in the display thread (low priority), never in the audio thread. A screen object registers
+  a draw function:  attr_display.setDrawer(&amp;MyClass::drawStatic, this, fps);
+- Frame rate per drawer (e.g. 10 fps). fps = 0: redraw only after attr_display.requestRedraw().
+- Diff update: only the changed column range of each of the 8 pages is sent over I2C
+  (a moving playhead = a few dozen bytes instead of 1024). Unchanged frames send nothing.
+- I2C runs via DMA; the thread sleeps between frames.
+
+Drawing API (only call it inside the draw function): clear, pixel, hline, vline, line, rect, fillrect,
+invert, circle, text (5x7, 6 px/char), textbig (2x), textwidth. Colors: 0 = off, 1 = on, 2 = invert.
+The display is switched off when the patch stops.</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets/>
+      <outlets/>
+      <displays>
+         <int32.label name="fps" description="frames drawn per second"/>
+         <int32.label name="bytes" description="display bytes sent per second (diff update)"/>
+         <int32.label name="drawus" description="time to draw one frame in microseconds (runs in the display thread)"/>
+         <int32.label name="i2cerr" description="I2C errors (display missing / wrong address?)"/>
+      </displays>
+      <params/>
+      <attribs>
+         <combo name="type">
+            <MenuEntries>
+               <string>SSD1306</string>
+               <string>SH1106</string>
+            </MenuEntries>
+            <CEntries>
+               <string>0</string>
+               <string>2</string>
+            </CEntries>
+         </combo>
+         <combo name="address">
+            <MenuEntries>
+               <string>0x3C</string>
+               <string>0x3D</string>
+            </MenuEntries>
+            <CEntries>
+               <string>0x3C</string>
+               <string>0x3D</string>
+            </CEntries>
+         </combo>
+      </attribs>
+      <includes>
+         <include>./smp_font5x7.h</include>
+      </includes>
+      <depends>
+         <depend>I2CD1</depend>
+      </depends>
+      <code.declaration><![CDATA[
+/* Frame buffers, SSD1306 page layout: byte x + 128 * (y / 8), bit (y % 8).
+   fb    : drawn by the drawer (inside the display thread)
+   shown : what is on the display now (for the diff) */
+uint8_t fb[1024];
+uint8_t shown[1024];
+
+typedef void (*drawfn_t)(void *ctx);
+volatile drawfn_t drawer;
+void *volatile drawer_ctx;
+volatile int32_t drawer_fps;
+volatile bool redraw_req;
+volatile uint32_t cnt_frames, cnt_bytes, cnt_err, last_draw_ticks;
+uint32_t ticks, last_frames, last_bytes;
+bool force_all;
+
+/* ---------------- control API (may be called from k-rate) ---------------- */
+void setDrawer(drawfn_t fn, void *ctx, int fps) { drawer_ctx = ctx; drawer_fps = fps; drawer = fn; redraw_req = true; }
+void setFps(int fps) { drawer_fps = fps; }
+void requestRedraw(void) { redraw_req = true; }
+
+/* ---------------- drawing API (only inside the draw function) ---------------- */
+/* the bigger helpers are real functions in SRAM3: inlined at every call site (-O3) they cost several kB of patch memory */
+#define GFX_COLD(n) __attribute__((section(".sram3.text.gfx_" #n), noinline, noclone))
+void clear(void) { memset(fb, 0, sizeof(fb)); }
+void pixel(int x, int y, int c) {
+   if ((unsigned)x >= 128 || (unsigned)y >= 64) return;
+   uint8_t *b = &fb[x + ((y >> 3) << 7)];
+   uint8_t m = 1 << (y & 7);
+   if (c == 1) *b |= m; else if (c == 0) *b &= ~m; else *b ^= m;
+}
+void hline(int x, int y, int w, int c) { for (int i = 0; i < w; i++) pixel(x + i, y, c); }
+void vline(int x, int y, int h, int c) { for (int i = 0; i < h; i++) pixel(x, y + i, c); }
+GFX_COLD(line) void line(int x0, int y0, int x1, int y1, int c) {
+   int dx = x1 > x0 ? x1 - x0 : x0 - x1, sx = x0 < x1 ? 1 : -1;
+   int dy = y1 > y0 ? y0 - y1 : y1 - y0, sy = y0 < y1 ? 1 : -1;
+   int err = dx + dy;
+   for (;;) {
+      pixel(x0, y0, c);
+      if (x0 == x1 && y0 == y1) break;
+      int e2 = 2 * err;
+      if (e2 >= dy) { err += dy; x0 += sx; }
+      if (e2 <= dx) { err += dx; y0 += sy; }
+   }
+}
+GFX_COLD(rect) void rect(int x, int y, int w, int h, int c) {
+   hline(x, y, w, c); hline(x, y + h - 1, w, c);
+   vline(x, y + 1, h - 2, c); vline(x + w - 1, y + 1, h - 2, c);
+}
+GFX_COLD(fillrect) void fillrect(int x, int y, int w, int h, int c) {
+   /* byte-wise fast path for whole pages would be possible; pixel loop is fast enough at 10 fps */
+   for (int j = 0; j < h; j++) hline(x, y + j, w, c);
+}
+void invert(int x, int y, int w, int h) { fillrect(x, y, w, h, 2); }
+GFX_COLD(circle) void circle(int cx, int cy, int r, int c) {
+   int x = r, y = 0, err = 1 - r;
+   while (x >= y) {
+      pixel(cx + x, cy + y, c); pixel(cx + y, cy + x, c); pixel(cx - y, cy + x, c); pixel(cx - x, cy + y, c);
+      pixel(cx - x, cy - y, c); pixel(cx - y, cy - x, c); pixel(cx + y, cy - x, c); pixel(cx + x, cy - y, c);
+      y++;
+      if (err < 0) err += 2 * y + 1; else { x--; err += 2 * (y - x) + 1; }
+   }
+}
+GFX_COLD(text) int text(int x, int y, const char *s, int c) {
+   for (; *s; s++, x += 6) {
+      unsigned ch = (unsigned char)*s;
+      if (ch < 32 || ch > 126) ch = '?';
+      const uint8_t *g = &smp_font5x7[(ch - 32) * 5];
+      for (int col = 0; col < 5; col++)
+         for (int row = 0; row < 7; row++)
+            if (g[col] & (1 << row)) pixel(x + col, y + row, c);
+   }
+   return x;
+}
+GFX_COLD(textbig) int textbig(int x, int y, const char *s, int c) {
+   for (; *s; s++, x += 12) {
+      unsigned ch = (unsigned char)*s;
+      if (ch < 32 || ch > 126) ch = '?';
+      const uint8_t *g = &smp_font5x7[(ch - 32) * 5];
+      for (int col = 0; col < 5; col++)
+         for (int row = 0; row < 7; row++)
+            if (g[col] & (1 << row)) fillrect(x + 2 * col, y + 2 * row, 2, 2, c);
+   }
+   return x;
+}
+int textwidth(const char *s, bool big) { return (int)strlen(s) * (big ? 12 : 6); }
+
+/* ---------------- I2C ---------------- */
+uint8_t *dma;   /* buffer in SRAM2: patch objects live in CCM RAM, which DMA cannot reach */
+
+bool i2c_send(int n) {
+   msg_t r = i2cMasterTransmitTimeout(&I2CD1, attr_address, dma, n, NULL, 0, 100); /* 100 ticks = 10 ms */
+   if (r != MSG_OK) { cnt_err++; return false; }
+   return true;
+}
+bool cmds(const uint8_t *c, int n) {
+   dma[0] = 0x00;                      /* control byte: command stream */
+   memcpy(dma + 1, c, n);
+   i2cAcquireBus(&I2CD1); bool ok = i2c_send(n + 1); i2cReleaseBus(&I2CD1);
+   return ok;
+}
+void display_init(void) {
+   static const uint8_t init[] = {
+      0xAE, 0xD5, 0x80, 0xA8, 0x3F, 0xD3, 0x00, 0x40,
+      0x8D, 0x14,                      /* charge pump (SSD1306) */
+      0x20, 0x02,                      /* page addressing (works on SSD1306 and SH1106) */
+      0xA1, 0xC8, 0xDA, 0x12, 0x81, 0xCF, 0xD9, 0xF1, 0xDB, 0x40,
+      0xA4, 0xA6, 0x2E, 0xAF
+   };
+   cmds(init, sizeof(init));
+}
+/* send only the changed column range [a, b] of page p */
+void send_span(int p, int a, int b) {
+   int col = a + attr_type;            /* SH1106 RAM is 132 wide, visible area starts at column 2 */
+   uint8_t addr[3] = { (uint8_t)(0xB0 + p), (uint8_t)(col & 0x0F), (uint8_t)(0x10 | (col >> 4)) };
+   if (!cmds(addr, 3)) return;
+   int n = b - a + 1;
+   dma[0] = 0x40;                      /* control byte: data */
+   memcpy(dma + 1, &fb[(p << 7) + a], n);
+   i2cAcquireBus(&I2CD1); bool ok = i2c_send(n + 1); i2cReleaseBus(&I2CD1);
+   if (ok) { memcpy(&shown[(p << 7) + a], &fb[(p << 7) + a], n); cnt_bytes += n; }
+}
+void flush_diff(void) {
+   for (int p = 0; p < 8; p++) {
+      const uint8_t *f = &fb[p << 7], *s = &shown[p << 7];
+      int a = 0, b = 127;
+      if (!force_all) {
+         while (a < 128 && f[a] == s[a]) a++;
+         if (a == 128) continue;         /* page unchanged: nothing to send */
+         while (f[b] == s[b]) b--;
+      }
+      send_span(p, a, b);
+   }
+   force_all = false;
+}
+
+/* ---------------- display thread ---------------- */
+msg_t thread_main(void) {
+   static uint8_t dmabuf[132] __attribute__ ((section (".sram2")));
+   dma = dmabuf;
+   display_init();
+   systime_t next = chVTGetSystemTimeX();
+   while (!chThdShouldTerminate()) {
+      drawfn_t fn = drawer;
+      int fps = drawer_fps;
+      systime_t now = chVTGetSystemTimeX();
+      bool due = fps > 0 && (int32_t)(now - next) >= 0;
+      if (fn && (due || redraw_req)) {
+         redraw_req = false;
+         if (due) {                      /* fixed frame grid (no drift); fell behind by a frame: restart the grid */
+            next += CH_CFG_ST_FREQUENCY / fps;
+            if ((int32_t)(now - next) >= 0) next = now + CH_CFG_ST_FREQUENCY / fps;
+         }
+         systime_t t0 = chVTGetSystemTimeX();
+         memset(fb, 0, sizeof(fb));
+         fn(drawer_ctx);                 /* draw the frame */
+         last_draw_ticks = chVTGetSystemTimeX() - t0;
+         flush_diff();                   /* send only what changed */
+         cnt_frames++;
+      }
+      chThdSleepMilliseconds(2);         /* reaction time to requestRedraw() */
+   }
+   static const uint8_t off[] = { 0xAE };   /* dark display after the patch stops */
+   cmds(off, 1);
+   chThdExit((msg_t)0);
+   return 0;
+}
+static msg_t thread_entry(void *arg) { return ((attr_parent *)arg)->thread_main(); }
+WORKING_AREA(wa_thread, 1024);     /* drawers run on this stack (chsnprintf etc.) */
+Thread *thd;
+]]></code.declaration>
+      <code.init><![CDATA[
+memset(fb, 0, sizeof(fb));
+memset(shown, 0, sizeof(shown));
+drawer = 0; drawer_ctx = 0; drawer_fps = 0; redraw_req = false;
+force_all = true;                /* first frame: whole display */
+cnt_frames = cnt_bytes = cnt_err = last_draw_ticks = 0;
+ticks = last_frames = last_bytes = 0;
+/* below normal priority: drawing only uses CPU time nobody else needs */
+thd = chThdCreateStatic(wa_thread, sizeof(wa_thread), NORMALPRIO - 2, (tfunc_t)thread_entry, (void *)this);
+]]></code.init>
+      <code.dispose><![CDATA[
+chThdTerminate(thd);
+chThdWait(thd);
+]]></code.dispose>
+      <code.krate><![CDATA[
+if (++ticks >= 3000) {           /* once per second */
+   ticks = 0;
+   disp_fps = cnt_frames - last_frames;  last_frames = cnt_frames;
+   disp_bytes = cnt_bytes - last_bytes;  last_bytes = cnt_bytes;
+   disp_drawus = last_draw_ticks * (1000000 / CH_CFG_ST_FREQUENCY);
+   disp_i2cerr = cnt_err;
+}
+]]></code.krate>
+   </object>
+   </patchobj>
+   <patchobj type="patch/object" uuid="931ebe52-8196-4bf5-811f-3ccc2349a68b" name="screens" x="252" y="154">
+      <params>
+         <int32 name="seconds" value="5"/>
+         <int32 name="fps" value="10"/>
+         <bool32.tgl name="hold" value="0"/>
+         <int32 name="goto" value="0"/>
+      </params>
+      <attribs>
+         <objref attributeName="display" obj="oled"/>
+      </attribs>
+      <object id="patch/object" uuid="931ebe52-8196-4bf5-811f-3ccc2349a68b">
+      <sDescription>Demo screens for smp/oled gfx, flipping automatically (default every 5 s):
+0 title / boot animation   1 pong screensaver   2 step sequencer (16 steps, 4 tracks, running playhead)
+3 sample waveform with moving start/end markers   4 recording with level meters   5 patch browser
+All drawing runs in the display thread (not in the audio thread); animations are time based, so they keep
+their speed at any frame rate. Set "display" to the name of the smp/oled gfx object.</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets/>
+      <outlets/>
+      <displays>
+         <int32.label name="screen" description="current screen"/>
+      </displays>
+      <params>
+         <int32 name="seconds" description="seconds per screen (0 = 5)">
+            <MinValue i="0"/>
+            <MaxValue i="60"/>
+         </int32>
+         <int32 name="fps" description="frames per second (0 = 10)">
+            <MinValue i="0"/>
+            <MaxValue i="30"/>
+         </int32>
+         <bool32.tgl name="hold" description="stay on one screen (chosen with goto)"/>
+         <int32 name="goto" description="screen to show while hold is on">
+            <MinValue i="0"/>
+            <MaxValue i="5"/>
+         </int32>
+      </params>
+      <attribs>
+         <objref name="display"/>
+      </attribs>
+      <includes/>
+      <code.declaration><![CDATA[
+#define NSCREENS 6
+/* written by k-rate, read by the display thread */
+volatile uint32_t kcount;      /* k-rate cycles, 3000 per second */
+volatile int32_t scr;          /* screen to show */
+volatile uint32_t scr_start;   /* kcount when that screen started */
+int32_t last_fps;
+
+/* used only inside the display thread */
+int32_t drawn_scr;
+uint32_t last_ms;
+uint32_t rnd;
+char buf[24];
+int32_t bx, by, bvx, bvy, p1, p2, s1, s2;   /* pong, ball in 1/16 px */
+uint16_t pat[4];                            /* sequencer: 4 tracks x 16 steps */
+int8_t wmax[128];                           /* waveform envelope per column */
+int32_t lvl[2], peak[2], peakhold[2];
+
+static int32_t clampi(int32_t v, int32_t lo, int32_t hi) { return v < lo ? lo : (v > hi ? hi : v); }
+uint32_t rand32(void) { rnd = rnd * 1664525u + 1013904223u; return rnd >> 8; }
+
+/* Layout for the common two-colour 0.96" modules: rows 0..15 are YELLOW (status), rows 16..63 BLUE (content),
+   with a small physical gap between them. Nothing important should cross y = 16. */
+#define ZONE 16
+
+/* yellow status zone: title on line 1, info on line 2, screen dots on the right */
+void header(const char *title, const char *info) {
+   attr_display.text(0, 0, title, 1);
+   if (info) attr_display.text(0, 8, info, 1);
+   for (int i = 0; i < NSCREENS; i++) {
+      int x = 128 - 6 * NSCREENS + 6 * i;
+      if (i == drawn_scr) attr_display.fillrect(x, 2, 3, 3, 1);
+      else attr_display.pixel(x + 1, 3, 1);
+   }
+}
+void reset_screen(void) {
+   last_ms = 0;
+   bx = 64 << 4; by = 40 << 4; bvx = 37; bvy = 23; p1 = p2 = 40; s1 = s2 = 0;
+   lvl[0] = lvl[1] = peak[0] = peak[1] = peakhold[0] = peakhold[1] = 0;
+}
+
+/* ---- 0: title / boot: big title in yellow, loading bar in blue ---- */
+void draw_title(uint32_t ms) {
+   const char *t = "MPK SAMPLER";
+   int x = ms < 600 ? 128 - (int)ms * (128 - 1) / 600 : 1;      /* slides in from the right */
+   attr_display.textbig(x + (126 - attr_display.textwidth(t, true)) / 2, 1, t, 1);
+   attr_display.text(25, 22, "axoloti core", 1);
+   int pct = ms / 30; if (pct > 100) pct = 100;
+   attr_display.rect(14, 36, 100, 8, 1);
+   attr_display.fillrect(16, 38, pct * 96 / 100, 4, 1);
+   if (pct < 100) { chsnprintf(buf, sizeof(buf), "%d%%", pct); attr_display.text(55, 50, buf, 1); }
+   else attr_display.text(49, 50, "ready", 1);
+}
+
+/* ---- 1: pong: score in yellow, playfield in blue ---- */
+void pong_step(void) {
+   bx += bvx; by += bvy;
+   if (by < ((ZONE + 1) << 4)) { by = (ZONE + 1) << 4; bvy = -bvy; }
+   if (by > (62 << 4)) { by = 62 << 4; bvy = -bvy; }
+   int x = bx >> 4, y = by >> 4;
+   if (bvx < 0) { if (p1 < y - 1) p1 += 2; else if (p1 > y + 1) p1 -= 2; }
+   else         { if (p2 < y - 1) p2 += 2; else if (p2 > y + 1) p2 -= 2; }
+   p1 = clampi(p1, ZONE + 6, 57);
+   p2 = clampi(p2, ZONE + 6, 57);
+   if (x <= 4 && bvx < 0) {
+      if (y >= p1 - 6 && y <= p1 + 6) { bvx = -bvx + 2; bvy += (y - p1) * 3; }
+      else { s2++; bx = 64 << 4; by = 40 << 4; bvx = 37; bvy = (int32_t)(rand32() % 41) - 20; }
+   }
+   if (x >= 122 && bvx > 0) {
+      if (y >= p2 - 6 && y <= p2 + 6) { bvx = -bvx - 2; bvy += (y - p2) * 3; }
+      else { s1++; bx = 64 << 4; by = 40 << 4; bvx = -37; bvy = (int32_t)(rand32() % 41) - 20; }
+   }
+   bvx = clampi(bvx, -70, 70);
+   bvy = clampi(bvy, -40, 40);
+}
+void draw_pong(uint32_t ms) {
+   while (last_ms + 20 <= ms) { pong_step(); last_ms += 20; }
+   chsnprintf(buf, sizeof(buf), "%d", s1); attr_display.textbig(56 - attr_display.textwidth(buf, true), 1, buf, 1);
+   attr_display.textbig(58, 1, ":", 1);
+   chsnprintf(buf, sizeof(buf), "%d", s2); attr_display.textbig(70, 1, buf, 1);
+   attr_display.hline(0, ZONE, 128, 1);                         /* top wall */
+   for (int y = ZONE + 2; y < 64; y += 4) attr_display.vline(63, y, 2, 1);
+   attr_display.fillrect(1, p1 - 6, 2, 13, 1);
+   attr_display.fillrect(125, p2 - 6, 2, 13, 1);
+   attr_display.fillrect((bx >> 4) - 1, (by >> 4) - 1, 3, 3, 1);
+}
+
+/* ---- 2: step sequencer: status in yellow, 4 x 16 grid in blue ---- */
+void draw_seq(uint32_t ms) {
+   static const char *const names[4] = { "KK", "SN", "HH", "CP" };
+   int step = (int)(ms * 8 / 1000) & 15;                        /* 120 BPM 16ths */
+   chsnprintf(buf, sizeof(buf), "120BPM PG1/8 %d.%d", step / 4 + 1, step % 4 + 1);
+   header("SEQUENCER", buf);
+   for (int t = 0; t < 4; t++) {
+      int y = ZONE + 1 + t * 12;
+      attr_display.text(0, y + 2, names[t], 1);
+      for (int s = 0; s < 16; s++) {
+         int x = 14 + s * 7;
+         if (pat[t] & (1 << s)) attr_display.fillrect(x, y, 6, 10, 1);
+         else if ((s & 3) == 0) attr_display.rect(x, y, 6, 10, 1);
+         else attr_display.fillrect(x + 2, y + 4, 2, 2, 1);
+      }
+   }
+   attr_display.invert(14 + step * 7 - 1, ZONE, 8, 48);         /* playhead, blue zone only */
+}
+
+/* ---- 3: waveform: name + times in yellow, wave in blue ---- */
+void draw_wave(uint32_t ms) {
+   int ph = (ms / 33) % 120; if (ph > 60) ph = 120 - ph;
+   int st = 6 + ph / 3, en = 118 - ph / 2;
+   int s_ms = st * 1500 / 128, e_ms = en * 1500 / 128;          /* pretend 1.5 s sample */
+   chsnprintf(buf, sizeof(buf), "S %d.%02d  E %d.%02d", s_ms / 1000, (s_ms % 1000) / 10, e_ms / 1000, (e_ms % 1000) / 10);
+   header("SAMPLE 3", buf);
+   const int mid = 40;
+   for (int x = 0; x < 128; x++) attr_display.vline(x, mid - wmax[x], 2 * wmax[x] + 1, 1);
+   for (int x = 0; x < st; x++) for (int y = ZONE; y < 64; y += 2) attr_display.pixel(x, y + (x & 1), 0);
+   for (int x = en + 1; x < 128; x++) for (int y = ZONE; y < 64; y += 2) attr_display.pixel(x, y + (x & 1), 0);
+   attr_display.vline(st, ZONE, 48, 1); attr_display.fillrect(st, ZONE, 4, 3, 1);
+   attr_display.vline(en, ZONE, 48, 1); attr_display.fillrect(en - 3, ZONE, 4, 3, 1);
+}
+
+/* ---- 4: recording: REC + time in yellow, meters in blue ---- */
+void draw_rec(uint32_t ms) {
+   uint32_t t = ms / 100;
+   chsnprintf(buf, sizeof(buf), "%02d:%02d.%d", (int)(t / 600), (int)((t / 10) % 60), (int)(t % 10));
+   if ((ms / 500) & 1) { attr_display.fillrect(1, 2, 11, 11, 1); attr_display.textbig(16, 1, "REC", 1); }
+   attr_display.text(60, 0, "PAD 5", 1);
+   attr_display.text(60, 8, buf, 1);
+   for (int ch = 0; ch < 2; ch++) {
+      int target = 35 + (int)(rand32() % 60);
+      if ((ms / 250) % 2 == 0 && ch == 0) target = 95;
+      lvl[ch] += (target - lvl[ch]) / 2;
+      if (lvl[ch] >= peak[ch]) { peak[ch] = lvl[ch]; peakhold[ch] = 10; }
+      else if (peakhold[ch] > 0) peakhold[ch]--; else if (peak[ch] > 3) peak[ch] -= 3;
+      int y = ZONE + 8 + ch * 18;
+      attr_display.text(0, y + 3, ch ? "R" : "L", 1);
+      attr_display.rect(8, y, 120, 13, 1);
+      int w = lvl[ch] * 114 / 100;
+      for (int x = 0; x < w; x += 3) attr_display.fillrect(10 + x, y + 2, 2, 9, 1);
+      attr_display.vline(10 + peak[ch] * 114 / 100, y + 1, 11, 1);
+   }
+}
+
+/* ---- 5: patch browser: title in yellow, list in blue ---- */
+void draw_browser(uint32_t ms) {
+   int sel = (int)(ms / 500) % 12;
+   chsnprintf(buf, sizeof(buf), "%d of 12", sel + 1);
+   header("PATCHES", buf);
+   int top = sel < 2 ? 0 : (sel > 9 ? 7 : sel - 2);
+   for (int i = 0; i < 5; i++) {
+      int n = top + i, y = ZONE + 2 + i * 9;
+      chsnprintf(buf, sizeof(buf), "%cPatch%d", n == 2 ? '*' : ' ', n + 1);
+      attr_display.text(4, y, buf, 1);
+      chsnprintf(buf, sizeof(buf), "%d smp", 1 + (n * 5) % 8);
+      attr_display.text(84, y, buf, 1);
+      if (n == sel) attr_display.invert(0, y - 1, 124, 9);
+   }
+   attr_display.vline(126, ZONE, 48, 1);
+   attr_display.fillrect(125, ZONE + 48 * top / 12, 3, 20, 1);
+}
+
+/* called by the display thread */
+void draw(void) {
+   int32_t s = scr;
+   uint32_t ms = (kcount - scr_start) / 3;
+   if (s != drawn_scr) { drawn_scr = s; reset_screen(); }
+   switch (s) {
+      case 0: draw_title(ms);   break;
+      case 1: draw_pong(ms);    break;
+      case 2: draw_seq(ms);     break;
+      case 3: draw_wave(ms);    break;
+      case 4: draw_rec(ms);     break;
+      default: draw_browser(ms); break;
+   }
+}
+static void drawStatic(void *ctx) { ((attr_parent *)ctx)->draw(); }
+]]></code.declaration>
+      <code.init><![CDATA[
+kcount = 0; scr = 0; scr_start = 0; drawn_scr = -1; rnd = 12345;
+reset_screen();
+pat[0] = 0x1111 | 0x0400;   /* kick */
+pat[1] = 0x1010;            /* snare on 2 and 4 */
+pat[2] = 0x5555 | 0x8000;   /* hats */
+pat[3] = 0x1000 | 0x0020;   /* clap */
+for (int x = 0; x < 128; x++) {          /* "drum hit" + smaller second hit */
+   float t = x / 128.0f;
+   float env = expf(-t * 4.0f);
+   if (t > 0.55f) env += 0.5f * expf(-(t - 0.55f) * 9.0f);
+   int v = (int)(20.0f * env * (0.6f + 0.4f * sinf(t * 90.0f)));
+   wmax[x] = v > 21 ? 21 : (v < 0 ? 0 : v);
+}
+last_fps = 0;   /* registration happens in the first k-rate cycle (init order of objects is not guaranteed) */
+]]></code.init>
+      <code.krate><![CDATA[
+kcount++;
+uint32_t secs = param_seconds > 0 ? param_seconds : 5;
+if (param_hold) {
+   int32_t g = param_goto % NSCREENS;
+   if (g != scr) { scr_start = kcount; scr = g; }
+} else if (kcount - scr_start >= secs * 3000) {
+   scr_start = kcount; scr = (scr + 1) % NSCREENS;
+}
+int32_t f = param_fps > 0 ? param_fps : 10;
+if (last_fps == 0) { last_fps = f; attr_display.setDrawer(&drawStatic, this, f); }
+else if (f != last_fps) { last_fps = f; attr_display.setFps(f); }
+disp_screen = scr;
+]]></code.krate>
+   </object>
+   </patchobj>
+   <nets/>
+   <settings>
+      <subpatchmode>no</subpatchmode>
+   </settings>
+   <notes><![CDATA[Generated by tools/build_patch.py - edit lib/objects/ and rebuild]]></notes>
+   <windowPos>
+      <x>100</x>
+      <y>100</y>
+      <width>800</width>
+      <height>500</height>
+   </windowPos>
+</patch-1.0>

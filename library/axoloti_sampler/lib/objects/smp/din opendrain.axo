@@ -1,0 +1,27 @@
+<objdefs appVersion="1.1.0">
+   <obj.normal id="din opendrain" uuid="26b1b65a-1c11-4647-8702-978f16274ec7">
+      <sDescription>Fix for DIN MIDI OUT on an ORIGINAL Axoloti Core running Ksoloti firmware.
+Ksoloti sets the MIDI TX pin (PG14) to push-pull. On the Axoloti Core the MIDI out jack has pin 4 on +5 V
+via 220 ohm, so a 3.3 V push-pull "idle high" still leaves ~1.7 V across the receiver's optocoupler:
+a small idle current that sensitive MIDI inputs (e.g. Waldorf Blofeld) cannot tell from data bits.
+The original Axoloti firmware 1.0.12 uses OPEN DRAIN for this pin (no idle current).
+This object switches PG14 to open drain at patch start and back to the Ksoloti setting when the patch stops.
+Put exactly one in every patch that uses DIN MIDI OUT on an Axoloti Core.</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets/>
+      <outlets/>
+      <displays/>
+      <params/>
+      <attribs/>
+      <includes/>
+      <code.init><![CDATA[
+/* same as original Axoloti firmware serial_midi.c */
+palSetPadMode(GPIOG, 14, PAL_MODE_ALTERNATE(8) | PAL_STM32_OTYPE_OPENDRAIN);
+]]></code.init>
+      <code.dispose><![CDATA[
+/* back to the Ksoloti firmware setting (serial_midi.c) */
+palSetPadMode(GPIOG, 14, PAL_MODE_ALTERNATE(8) | PAL_STM32_PUDR_PULLUP | PAL_STM32_OTYPE_PUSHPULL);
+]]></code.dispose>
+   </obj.normal>
+</objdefs>

@@ -1,0 +1,16 @@
+<patch-1.0>
+   <comment type="patch/comment" x="14" y="14" text="Play this one with your keyboard. Its sound goes to link channel 1."/>
+   <comment type="patch/comment" x="14" y="28" text="Open 'link - 2 receive with echo' in a second Plugxoloti (plugin, FX or app)."/>
+   <obj type="midi/in/keyb" name="keyb" x="14" y="70"><params/><attribs/></obj>
+   <obj type="env/adsr" name="adsr" x="14" y="210"><params><frac32.s.map name="a" value="-30.0"/><frac32.s.map name="d" value="10.0"/><frac32.u.map name="s" value="40.0"/><frac32.s.map name="r" value="10.0"/></params><attribs/></obj>
+   <obj type="osc/saw" name="saw" x="210" y="70"><params><frac32.s.map name="pitch" value="0.0"/></params><attribs/></obj>
+   <obj type="math/*" name="vca" x="350" y="210"><params/><attribs/></obj>
+   <obj type="link/audio send" name="send" x="490" y="210"><params/><attribs><combo attributeName="channel" selection="1"/></attribs></obj>
+   <nets>
+      <net><source obj="keyb" outlet="note"/><dest obj="saw" inlet="pitch"/></net>
+      <net><source obj="keyb" outlet="gate"/><dest obj="adsr" inlet="gate"/></net>
+      <net><source obj="saw" outlet="wave"/><dest obj="vca" inlet="a"/></net>
+      <net><source obj="adsr" outlet="env"/><dest obj="vca" inlet="b"/></net>
+      <net><source obj="vca" outlet="result"/><dest obj="send" inlet="left"/><dest obj="send" inlet="right"/></net>
+   </nets>
+</patch-1.0>

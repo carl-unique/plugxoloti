@@ -1,0 +1,1126 @@
+<patch-1.0 appVersion="1.1.0">
+   <comment type="patch/comment" x="14" y="14" text="SAMPLER v1: bank A pad = play slot, HOLD bank B pad = record Line In. PROG CHANGE bank B pads 5-8: edit / metronome / play / rec."/>
+   <comment type="patch/comment" x="14" y="28" text="EDIT mode: black keys = page, white keys = steps, K1 = BPM, K4 = length. Metronome click -&gt; headphones (cuemode) or speakers."/>
+   <comment type="patch/comment" x="14" y="42" text="Monitor: Line In is mixed to the output at half volume (mixer gain2). Keys go to DIN except in EDIT mode."/>
+   <obj type="gpio/i2c/config" uuid="b095a33e56de5fcd23740a7d983bc0bafb315d81" name="i2c" x="14" y="112">
+      <params/>
+      <attribs/>
+   </obj>
+   <patchobj type="patch/object" uuid="ef0f7ccf-8e55-4d17-ba8f-24c7c45c1cac" name="oled" x="14" y="182">
+      <params/>
+      <attribs>
+         <combo attributeName="type" selection="SSD1306"/>
+         <combo attributeName="address" selection="0x3C"/>
+      </attribs>
+      <object id="patch/object" uuid="ef0f7ccf-8e55-4d17-ba8f-24c7c45c1cac">
+      <sDescription>Low-CPU graphics driver for a 128x64 I2C OLED (SSD1306 / SH1106) on PB8 (SCL) / PB9 (SDA).
+Needs exactly one gpio/i2c/config in the patch.
+
+CPU saving:
+- ALL drawing runs in the display thread (low priority), never in the audio thread. A screen object registers
+  a draw function:  attr_display.setDrawer(&amp;MyClass::drawStatic, this, fps);
+- Frame rate per drawer (e.g. 10 fps). fps = 0: redraw only after attr_display.requestRedraw().
+- Diff update: only the changed column range of each of the 8 pages is sent over I2C
+  (a moving playhead = a few dozen bytes instead of 1024). Unchanged frames send nothing.
+- I2C runs via DMA; the thread sleeps between frames.
+
+Drawing API (only call it inside the draw function): clear, pixel, hline, vline, line, rect, fillrect,
+invert, circle, text (5x7, 6 px/char), textbig (2x), textwidth. Colors: 0 = off, 1 = on, 2 = invert.
+The display is switched off when the patch stops.</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets/>
+      <outlets/>
+      <displays>
+         <int32.label name="fps" description="frames drawn per second"/>
+         <int32.label name="bytes" description="display bytes sent per second (diff update)"/>
+         <int32.label name="drawus" description="time to draw one frame in microseconds (runs in the display thread)"/>
+         <int32.label name="i2cerr" description="I2C errors (display missing / wrong address?)"/>
+      </displays>
+      <params/>
+      <attribs>
+         <combo name="type">
+            <MenuEntries>
+               <string>SSD1306</string>
+               <string>SH1106</string>
+            </MenuEntries>
+            <CEntries>
+               <string>0</string>
+               <string>2</string>
+            </CEntries>
+         </combo>
+         <combo name="address">
+            <MenuEntries>
+               <string>0x3C</string>
+               <string>0x3D</string>
+            </MenuEntries>
+            <CEntries>
+               <string>0x3C</string>
+               <string>0x3D</string>
+            </CEntries>
+         </combo>
+      </attribs>
+      <includes>
+         <include>./smp_font5x7.h</include>
+      </includes>
+      <depends>
+         <depend>I2CD1</depend>
+      </depends>
+      <code.declaration><![CDATA[
+/* Frame buffers, SSD1306 page layout: byte x + 128 * (y / 8), bit (y % 8).
+   fb    : drawn by the drawer (inside the display thread)
+   shown : what is on the display now (for the diff) */
+uint8_t fb[1024];
+uint8_t shown[1024];
+
+typedef void (*drawfn_t)(void *ctx);
+volatile drawfn_t drawer;
+void *volatile drawer_ctx;
+volatile int32_t drawer_fps;
+volatile bool redraw_req;
+volatile uint32_t cnt_frames, cnt_bytes, cnt_err, last_draw_ticks;
+uint32_t ticks, last_frames, last_bytes;
+bool force_all;
+
+/* ---------------- control API (may be called from k-rate) ---------------- */
+void setDrawer(drawfn_t fn, void *ctx, int fps) { drawer_ctx = ctx; drawer_fps = fps; drawer = fn; redraw_req = true; }
+void setFps(int fps) { drawer_fps = fps; }
+void requestRedraw(void) { redraw_req = true; }
+
+/* ---------------- drawing API (only inside the draw function) ---------------- */
+void clear(void) { memset(fb, 0, sizeof(fb)); }
+void pixel(int x, int y, int c) {
+   if ((unsigned)x >= 128 || (unsigned)y >= 64) return;
+   uint8_t *b = &fb[x + ((y >> 3) << 7)];
+   uint8_t m = 1 << (y & 7);
+   if (c == 1) *b |= m; else if (c == 0) *b &= ~m; else *b ^= m;
+}
+void hline(int x, int y, int w, int c) { for (int i = 0; i < w; i++) pixel(x + i, y, c); }
+void vline(int x, int y, int h, int c) { for (int i = 0; i < h; i++) pixel(x, y + i, c); }
+void line(int x0, int y0, int x1, int y1, int c) {
+   int dx = x1 > x0 ? x1 - x0 : x0 - x1, sx = x0 < x1 ? 1 : -1;
+   int dy = y1 > y0 ? y0 - y1 : y1 - y0, sy = y0 < y1 ? 1 : -1;
+   int err = dx + dy;
+   for (;;) {
+      pixel(x0, y0, c);
+      if (x0 == x1 && y0 == y1) break;
+      int e2 = 2 * err;
+      if (e2 >= dy) { err += dy; x0 += sx; }
+      if (e2 <= dx) { err += dx; y0 += sy; }
+   }
+}
+void rect(int x, int y, int w, int h, int c) {
+   hline(x, y, w, c); hline(x, y + h - 1, w, c);
+   vline(x, y + 1, h - 2, c); vline(x + w - 1, y + 1, h - 2, c);
+}
+void fillrect(int x, int y, int w, int h, int c) {
+   /* byte-wise fast path for whole pages would be possible; pixel loop is fast enough at 10 fps */
+   for (int j = 0; j < h; j++) hline(x, y + j, w, c);
+}
+void invert(int x, int y, int w, int h) { fillrect(x, y, w, h, 2); }
+void circle(int cx, int cy, int r, int c) {
+   int x = r, y = 0, err = 1 - r;
+   while (x >= y) {
+      pixel(cx + x, cy + y, c); pixel(cx + y, cy + x, c); pixel(cx - y, cy + x, c); pixel(cx - x, cy + y, c);
+      pixel(cx - x, cy - y, c); pixel(cx - y, cy - x, c); pixel(cx + y, cy - x, c); pixel(cx + x, cy - y, c);
+      y++;
+      if (err < 0) err += 2 * y + 1; else { x--; err += 2 * (y - x) + 1; }
+   }
+}
+int text(int x, int y, const char *s, int c) {
+   for (; *s; s++, x += 6) {
+      unsigned ch = (unsigned char)*s;
+      if (ch < 32 || ch > 126) ch = '?';
+      const uint8_t *g = &smp_font5x7[(ch - 32) * 5];
+      for (int col = 0; col < 5; col++)
+         for (int row = 0; row < 7; row++)
+            if (g[col] & (1 << row)) pixel(x + col, y + row, c);
+   }
+   return x;
+}
+int textbig(int x, int y, const char *s, int c) {
+   for (; *s; s++, x += 12) {
+      unsigned ch = (unsigned char)*s;
+      if (ch < 32 || ch > 126) ch = '?';
+      const uint8_t *g = &smp_font5x7[(ch - 32) * 5];
+      for (int col = 0; col < 5; col++)
+         for (int row = 0; row < 7; row++)
+            if (g[col] & (1 << row)) fillrect(x + 2 * col, y + 2 * row, 2, 2, c);
+   }
+   return x;
+}
+int textwidth(const char *s, bool big) { return (int)strlen(s) * (big ? 12 : 6); }
+
+/* ---------------- I2C ---------------- */
+uint8_t *dma;   /* buffer in SRAM2: patch objects live in CCM RAM, which DMA cannot reach */
+
+bool i2c_send(int n) {
+   msg_t r = i2cMasterTransmitTimeout(&I2CD1, attr_address, dma, n, NULL, 0, 100); /* 100 ticks = 10 ms */
+   if (r != MSG_OK) { cnt_err++; return false; }
+   return true;
+}
+bool cmds(const uint8_t *c, int n) {
+   dma[0] = 0x00;                      /* control byte: command stream */
+   memcpy(dma + 1, c, n);
+   i2cAcquireBus(&I2CD1); bool ok = i2c_send(n + 1); i2cReleaseBus(&I2CD1);
+   return ok;
+}
+void display_init(void) {
+   static const uint8_t init[] = {
+      0xAE, 0xD5, 0x80, 0xA8, 0x3F, 0xD3, 0x00, 0x40,
+      0x8D, 0x14,                      /* charge pump (SSD1306) */
+      0x20, 0x02,                      /* page addressing (works on SSD1306 and SH1106) */
+      0xA1, 0xC8, 0xDA, 0x12, 0x81, 0xCF, 0xD9, 0xF1, 0xDB, 0x40,
+      0xA4, 0xA6, 0x2E, 0xAF
+   };
+   cmds(init, sizeof(init));
+}
+/* send only the changed column range [a, b] of page p */
+void send_span(int p, int a, int b) {
+   int col = a + attr_type;            /* SH1106 RAM is 132 wide, visible area starts at column 2 */
+   uint8_t addr[3] = { (uint8_t)(0xB0 + p), (uint8_t)(col & 0x0F), (uint8_t)(0x10 | (col >> 4)) };
+   if (!cmds(addr, 3)) return;
+   int n = b - a + 1;
+   dma[0] = 0x40;                      /* control byte: data */
+   memcpy(dma + 1, &fb[(p << 7) + a], n);
+   i2cAcquireBus(&I2CD1); bool ok = i2c_send(n + 1); i2cReleaseBus(&I2CD1);
+   if (ok) { memcpy(&shown[(p << 7) + a], &fb[(p << 7) + a], n); cnt_bytes += n; }
+}
+void flush_diff(void) {
+   for (int p = 0; p < 8; p++) {
+      const uint8_t *f = &fb[p << 7], *s = &shown[p << 7];
+      int a = 0, b = 127;
+      if (!force_all) {
+         while (a < 128 && f[a] == s[a]) a++;
+         if (a == 128) continue;         /* page unchanged: nothing to send */
+         while (f[b] == s[b]) b--;
+      }
+      send_span(p, a, b);
+   }
+   force_all = false;
+}
+
+/* ---------------- display thread ---------------- */
+msg_t thread_main(void) {
+   static uint8_t dmabuf[132] __attribute__ ((section (".sram2")));
+   dma = dmabuf;
+   display_init();
+   systime_t next = chVTGetSystemTimeX();
+   while (!chThdShouldTerminate()) {
+      drawfn_t fn = drawer;
+      int fps = drawer_fps;
+      systime_t now = chVTGetSystemTimeX();
+      bool due = fps > 0 && (int32_t)(now - next) >= 0;
+      if (fn && (due || redraw_req)) {
+         redraw_req = false;
+         if (fps > 0) next = now + CH_CFG_ST_FREQUENCY / fps;
+         systime_t t0 = chVTGetSystemTimeX();
+         memset(fb, 0, sizeof(fb));
+         fn(drawer_ctx);                 /* draw the frame */
+         last_draw_ticks = chVTGetSystemTimeX() - t0;
+         flush_diff();                   /* send only what changed */
+         cnt_frames++;
+      }
+      chThdSleepMilliseconds(5);
+   }
+   static const uint8_t off[] = { 0xAE };   /* dark display after the patch stops */
+   cmds(off, 1);
+   chThdExit((msg_t)0);
+   return 0;
+}
+static msg_t thread_entry(void *arg) { return ((attr_parent *)arg)->thread_main(); }
+WORKING_AREA(wa_thread, 1024);     /* drawers run on this stack (chsnprintf etc.) */
+Thread *thd;
+]]></code.declaration>
+      <code.init><![CDATA[
+memset(fb, 0, sizeof(fb));
+memset(shown, 0, sizeof(shown));
+drawer = 0; drawer_ctx = 0; drawer_fps = 0; redraw_req = false;
+force_all = true;                /* first frame: whole display */
+cnt_frames = cnt_bytes = cnt_err = last_draw_ticks = 0;
+ticks = last_frames = last_bytes = 0;
+/* below normal priority: drawing only uses CPU time nobody else needs */
+thd = chThdCreateStatic(wa_thread, sizeof(wa_thread), NORMALPRIO - 2, (tfunc_t)thread_entry, (void *)this);
+]]></code.init>
+      <code.dispose><![CDATA[
+chThdTerminate(thd);
+chThdWait(thd);
+]]></code.dispose>
+      <code.krate><![CDATA[
+if (++ticks >= 3000) {           /* once per second */
+   ticks = 0;
+   disp_fps = cnt_frames - last_frames;  last_frames = cnt_frames;
+   disp_bytes = cnt_bytes - last_bytes;  last_bytes = cnt_bytes;
+   disp_drawus = last_draw_ticks * (1000000 / CH_CFG_ST_FREQUENCY);
+   disp_i2cerr = cnt_err;
+}
+]]></code.krate>
+   </object>
+   </patchobj>
+   <obj type="audio/in stereo" uuid="99848ad6d90a8e615e83b2e619cfc806f28e7281" name="in" x="14" y="336">
+      <params/>
+      <attribs/>
+   </obj>
+   <patchobj type="patch/object" uuid="cb2b397c-3a10-4999-a764-d9525225095a" name="smp" x="150" y="336">
+      <params>
+         <frac32.u.map name="gain" value="64.0"/>
+         <frac32.u.map name="thresh" value="0.0"/>
+      </params>
+      <attribs/>
+      <object id="patch/object" uuid="cb2b397c-3a10-4999-a764-d9525225095a">
+      <sDescription>8-slot sampler for the Akai MPK mini (USB host, pads on channel 10).
+Bank A pad N = play slot N (one-shot, velocity = volume). 16 voices: hits overlap, also the same sample; when all are busy the oldest voice is stolen.
+Bank B pad N HELD = record Line In (mono, (L+R)/2) into slot N, release = stop. Max 8 s per slot.
+thresh > 0: after pressing the record pad, recording only starts once the input is louder than thresh (cuts silence).
+Slots live in SDRAM (8 x 8 s x 16 bit = 6 MB). Start/end of every recording get a 1.3 ms fade (no clicks).
+Other objects can trigger slots: attr_sampler.trigger(slot, velocity), and read the state (see declaration).</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets>
+         <frac32buffer name="inl" description="input left (Line In)"/>
+         <frac32buffer name="inr" description="input right (Line In)"/>
+      </inlets>
+      <outlets>
+         <frac32buffer name="left" description="sampler out left"/>
+         <frac32buffer name="right" description="sampler out right"/>
+      </outlets>
+      <displays>
+         <int32.label name="recslot" description="slot being recorded (0 = none, 1..8)"/>
+         <int32.label name="voices" description="voices playing"/>
+      </displays>
+      <params>
+         <frac32.u.map name="gain" description="playback volume (64 = 1.0)"/>
+         <frac32.u.map name="thresh" description="record trigger level, 0 = start immediately"/>
+      </params>
+      <attribs/>
+      <includes/>
+      <code.declaration><![CDATA[
+#define NSLOT 8
+#define SLOTLEN (48000 * 8)
+#define DECLICK 64
+
+/* MPK mini factory preset, measured (protocol.md 5.2) */
+const uint8_t padA[NSLOT] = { 37, 36, 42, 35, 40, 38, 46, 44 };
+const uint8_t padB[NSLOT] = { 47, 45, 43, 41, 49, 55, 51, 48 };
+
+int16_t *buf[NSLOT];
+
+/* ---- state, readable by other objects (display thread reads it too) ---- */
+volatile int32_t len[NSLOT];        /* recorded length in samples, 0 = empty */
+/* voice pool: every hit gets its own voice, so the same sample can overlap itself */
+#define NVOICE 16
+volatile int32_t v_slot[NVOICE];    /* slot played by the voice, -1 = free */
+volatile int32_t v_pos[NVOICE];
+float v_gain[NVOICE];
+uint32_t v_age[NVOICE];             /* start order, for stealing the oldest voice */
+uint32_t age_counter;
+volatile int32_t rec_slot;          /* slot being recorded, -1 = none */
+volatile int32_t rec_pos;           /* samples recorded so far */
+volatile bool rec_waiting;          /* armed, waiting for the threshold */
+volatile int32_t level;             /* input peak of the last block, 0..32767 */
+volatile int32_t last_rec;          /* last finished slot, -1 = none */
+volatile uint32_t rec_count;        /* increments after every finished recording */
+
+/* ---- requests (MIDI handler / other objects -> audio code) ---- */
+volatile int32_t req_play[NSLOT];   /* velocity, 0 = none */
+volatile int32_t req_rec_start, req_rec_stop;
+
+int slot_of(const uint8_t *t, uint8_t note) {
+   for (int i = 0; i < NSLOT; i++) if (t[i] == note) return i;
+   return -1;
+}
+void trigger(int slot, int vel) { if (slot >= 0 && slot < NSLOT && vel > 0) req_play[slot] = vel; }
+bool playing(int slot) { for (int v = 0; v < NVOICE; v++) if (v_slot[v] == slot) return true; return false; }
+void stop_slot(int slot) { for (int v = 0; v < NVOICE; v++) if (v_slot[v] == slot) v_slot[v] = -1; }
+void start_voice(int slot, int vel) {
+   int best = -1;
+   for (int v = 0; v < NVOICE; v++) if (v_slot[v] < 0) { best = v; break; }
+   if (best < 0) {                                   /* all busy: steal the oldest */
+      best = 0;
+      for (int v = 1; v < NVOICE; v++) if ((int32_t)(v_age[v] - v_age[best]) < 0) best = v;
+   }
+   v_pos[best] = 0;
+   v_gain[best] = (float)vel / 127.0f;
+   v_age[best] = age_counter++;
+   v_slot[best] = slot;
+}
+
+void finish_rec(void) {
+   int s = rec_slot;
+   if (s < 0) return;
+   int n = rec_waiting ? 0 : rec_pos;
+   int16_t *b = buf[s];
+   for (int i = 0; i < DECLICK && i < n; i++) b[i] = (int16_t)((b[i] * i) / DECLICK);              /* fade in  */
+   for (int i = 0; i < DECLICK && i < n; i++) b[n - 1 - i] = (int16_t)((b[n - 1 - i] * i) / DECLICK); /* fade out */
+   len[s] = n;
+   rec_slot = -1;
+   rec_waiting = false;
+   if (n > 0) { last_rec = s; rec_count++; }
+}
+]]></code.declaration>
+      <code.init><![CDATA[
+static int16_t _buf[NSLOT][SLOTLEN] __attribute__ ((section (".sdram")));
+for (int s = 0; s < NSLOT; s++) {
+   buf[s] = &_buf[s][0];
+   len[s] = 0; req_play[s] = 0;
+}
+for (int v = 0; v < NVOICE; v++) { v_slot[v] = -1; v_pos[v] = 0; v_gain[v] = 0.0f; v_age[v] = 0; }
+age_counter = 0;
+rec_slot = -1; rec_pos = 0; rec_waiting = false;
+level = 0; last_rec = -1; rec_count = 0;
+req_rec_start = -1; req_rec_stop = -1;
+]]></code.init>
+      <code.krate><![CDATA[
+float master = (float)param_gain / (float)(1 << 27);
+
+/* --- requests --- */
+if (req_rec_start >= 0) {
+   int s = req_rec_start; req_rec_start = -1;
+   if (rec_slot >= 0) finish_rec();          /* only one recording at a time */
+   stop_slot(s);                             /* its buffer gets overwritten */
+   len[s] = 0;
+   rec_pos = 0;
+   rec_waiting = param_thresh > 0;
+   rec_slot = s;
+}
+if (req_rec_stop >= 0) {
+   if (req_rec_stop == rec_slot) finish_rec();
+   req_rec_stop = -1;
+}
+for (int s = 0; s < NSLOT; s++) {
+   int v = req_play[s];
+   if (v) {
+      req_play[s] = 0;
+      if (s != rec_slot && len[s] > 0) start_voice(s, v);
+   }
+}
+
+/* --- audio --- */
+int32_t peak = 0, nvoices = 0;
+for (int v = 0; v < NVOICE; v++) if (v_slot[v] >= 0) nvoices++;
+for (int j = 0; j < BUFSIZE; j++) {
+   int32_t in = (inlet_inl[j] >> 1) + (inlet_inr[j] >> 1);     /* mono, q27 */
+   int32_t a = in < 0 ? -in : in;
+   if (a > peak) peak = a;
+   if (rec_slot >= 0) {
+      if (rec_waiting && a > param_thresh) rec_waiting = false;
+      if (!rec_waiting) {
+         buf[rec_slot][rec_pos++] = (int16_t)__SSAT(in >> 12, 16);
+         if (rec_pos >= SLOTLEN) finish_rec();
+      }
+   }
+   float mix = 0.0f;
+   if (nvoices) {
+      for (int v = 0; v < NVOICE; v++) {
+         int32_t s = v_slot[v];
+         if (s < 0) continue;
+         int32_t p = v_pos[v];
+         mix += (float)buf[s][p] * v_gain[v];
+         if (++p >= len[s]) v_slot[v] = -1; else v_pos[v] = p;
+      }
+   }
+   int32_t o = __SSAT((int32_t)(mix * master * 4096.0f), 28);   /* int16 -> q27 */
+   outlet_left[j] = o;
+   outlet_right[j] = o;
+}
+level = peak >> 12;
+disp_recslot = rec_slot + 1;
+disp_voices = nvoices;
+]]></code.krate>
+      <code.midihandler><![CDATA[
+if (dev != MIDI_DEVICE_USB_HOST) return;
+if ((status & 0x0F) != 9) return;                 /* pads: channel 10 */
+uint8_t type = status & 0xF0;
+if (type == MIDI_NOTE_ON && data2 > 0) {
+   int a = slot_of(padA, data1);
+   if (a >= 0) req_play[a] = data2;
+   int b = slot_of(padB, data1);
+   if (b >= 0) req_rec_start = b;
+} else if (type == MIDI_NOTE_OFF || (type == MIDI_NOTE_ON && data2 == 0)) {
+   int b = slot_of(padB, data1);
+   if (b >= 0) req_rec_stop = b;
+}
+]]></code.midihandler>
+   </object>
+   </patchobj>
+   <patchobj type="patch/object" uuid="bdeb0c97-c5e7-407f-ac1c-8b4f1e4fadd3" name="seq" x="150" y="476">
+      <params>
+         <frac32.u.map name="clickvol" value="24.0"/>
+      </params>
+      <attribs>
+         <objref attributeName="sampler" obj="smp"/>
+      </attribs>
+      <object id="patch/object" uuid="bdeb0c97-c5e7-407f-ac1c-8b4f1e4fadd3">
+      <sDescription>Step sequencer for smp/sampler: 8 tracks (= the 8 sample slots) x up to 64 steps (16th notes).
+
+MPK mini, pads in CC mode, bank A pads 1..4 (CC 20..23)  - or -  PROG CHANGE mode, bank B pads 5..8 (PC 12..15):
+   1 / 5 = EDIT mode on/off   2 / 6 = metronome on/off   3 / 7 = PLAY/STOP   4 / 8 = RECORD arm
+Live recording: while playing with RECORD armed, bank A pad hits are quantized to the nearest 16th.
+EDIT mode (keys are not sent to DIN, use the "edit" outlet for smp/key thru "block"), octave on 0:
+   bank A pad      = select track (also plays it)      sustain + bank A pad = clear that track
+   black keys      = page 1..8 (8 steps each): C#3 D#3 F#3 G#3 A#3 C#4 D#4 F#4
+   white keys      = step 1..8 of the page on/off: C3 D3 E3 F3 G3 A3 B3 C4
+   D4 = copy page to the next page   E4 = clear page   F4 = clear track
+   K1 (CC13) = tempo 60..187 BPM     K4 (CC16) = length 4 / 8 / 16 / 32 / 64 steps
+   Knobs use PICKUP: they only take over once turned through the current value (no jumps).
+The metronome click comes out of "click" (route it to smp/out cue).</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets/>
+      <outlets>
+         <frac32buffer.bipolar name="click" description="metronome click (to smp/out cue)"/>
+         <bool32 name="edit" description="high while EDIT mode is on (to smp/key thru block)"/>
+         <bool32.pulse name="beat" description="pulse on every quarter note while playing"/>
+      </outlets>
+      <displays>
+         <int32.label name="step" description="current step (1..)"/>
+         <int32.label name="bpmnow" description="tempo"/>
+      </displays>
+      <params>
+         <frac32.u.map name="clickvol" description="metronome volume"/>
+      </params>
+      <attribs>
+         <objref name="sampler"/>
+      </attribs>
+      <includes/>
+      <code.declaration><![CDATA[
+#define NTRK 8
+#define NSTEP 64
+#define BASE_NOTE 48     /* lowest MPK key with octave 0 (C3) */
+
+uint8_t vel[NTRK][NSTEP];            /* 0 = step off, else velocity */
+
+/* state (read by the display) */
+volatile int32_t bpm, length, step, page, sel;
+volatile bool running, recarm, metro, edit, shift;
+volatile uint32_t pattern_changes;   /* increments on every edit (display redraw hint) */
+
+/* timing */
+float pos, spstep;                   /* samples into the current step, samples per step */
+int8_t skip[NTRK];                   /* step to skip once (after quantizing a hit forward) */
+
+/* click synth */
+uint32_t cphase, cinc; float cenv;
+
+/* requests from the MIDI handler, processed in k-rate */
+#define QN 16
+volatile uint8_t q_type[QN], q_a[QN], q_b[QN];
+volatile uint32_t q_wr, q_rd;
+enum { EV_PC = 1, EV_PAD, EV_KEY, EV_CC };
+
+const uint8_t padA[NTRK] = { 37, 36, 42, 35, 40, 38, 46, 44 };
+
+/* ---- knob pickup (soft takeover) for absolute pots ----
+   A knob only takes over once it reaches the current value (moves through it or comes within +-2).
+   Until then it does nothing, and the display shows which way to turn (dir: +1 = turn up, -1 = turn down).
+   reset() whenever the knob gets a new job or the value was changed elsewhere. */
+struct Pickup {
+   int32_t last;      /* last physical knob position, -1 = unknown */
+   bool caught;
+   int32_t dir;       /* hint for the display: +1 turn up, -1 turn down, 0 = caught / unknown */
+   void reset(void) { caught = false; dir = 0; }
+   /* knob = 0..127, target = current value expressed as a knob position 0..127 */
+   bool feed(int32_t knob, int32_t target) {
+      if (!caught) {
+         int32_t d = knob - target;
+         bool crossed = last >= 0 && ((last - target) * d <= 0);
+         if (d >= -2 && d <= 2) crossed = true;
+         if (crossed) caught = true;
+         dir = caught ? 0 : (d < 0 ? 1 : -1);
+      }
+      last = knob;
+      return caught;
+   }
+};
+Pickup pk_bpm, pk_len;
+int32_t len_index(int32_t l) { return l <= 4 ? 0 : l <= 8 ? 1 : l <= 16 ? 2 : l <= 32 ? 3 : 4; }
+
+void push(uint8_t t, uint8_t a, uint8_t b) {
+   if (q_wr - q_rd >= QN) return;
+   uint32_t i = q_wr % QN;
+   q_type[i] = t; q_a[i] = a; q_b[i] = b;
+   q_wr++;
+}
+void click(bool accent) {
+   cenv = accent ? 1.0f : 0.6f;
+   cinc = (uint32_t)((accent ? 1500.0f : 1000.0f) / 48000.0f * 4294967296.0f);
+   cphase = 0;
+}
+void play_step(int s) {
+   for (int t = 0; t < NTRK; t++) {
+      if (vel[t][s] && skip[t] != s) attr_sampler.trigger(t, vel[t][s]);
+      if (skip[t] == s) skip[t] = -1;
+   }
+   if (metro && (s & 3) == 0) click((s & 15) == 0);
+}
+void start(void) { step = 0; pos = 0; running = true; for (int t = 0; t < NTRK; t++) skip[t] = -1; play_step(0); }
+
+/* key in EDIT mode: white = step, black = page, upper white = functions */
+void edit_key(int note) {
+   static const int8_t white[24] = { 0,-1,1,-1,2,3,-1,4,-1,5,-1,6, 7,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1 };
+   static const int8_t black[24] = {-1,0,-1,1,-1,-1,2,-1,3,-1,4,-1,-1,5,-1,6,-1,-1,7,-1,-1,-1,-1,-1 };
+   int r = note - BASE_NOTE;
+   if (r < 0 || r > 24) return;                 /* octave not on 0: ignore */
+   if (r < 24 && white[r] >= 0) {               /* step on/off */
+      int s = page * 8 + white[r];
+      if (s < NSTEP) vel[sel][s] = vel[sel][s] ? 0 : 100;
+   } else if (r < 24 && black[r] >= 0) {        /* page */
+      page = black[r];
+   } else if (r == 14) {                        /* D4: copy page to next */
+      int dst = (page + 1) & 7;
+      for (int t = 0; t < NTRK; t++) for (int i = 0; i < 8; i++) vel[t][dst * 8 + i] = vel[t][page * 8 + i];
+      page = dst;
+   } else if (r == 16) {                        /* E4: clear page (selected track) */
+      for (int i = 0; i < 8; i++) vel[sel][page * 8 + i] = 0;
+   } else if (r == 17) {                        /* F4: clear track */
+      for (int i = 0; i < NSTEP; i++) vel[sel][i] = 0;
+   }
+   pattern_changes++;
+}
+]]></code.declaration>
+      <code.init><![CDATA[
+for (int t = 0; t < NTRK; t++) { for (int s = 0; s < NSTEP; s++) vel[t][s] = 0; skip[t] = -1; }
+bpm = 120; length = 16; step = 0; page = 0; sel = 0;
+running = recarm = metro = edit = shift = false;
+pattern_changes = 0;
+pos = 0; spstep = 6000;
+cphase = cinc = 0; cenv = 0;
+q_wr = q_rd = 0;
+pk_bpm.last = -1; pk_bpm.reset();
+pk_len.last = -1; pk_len.reset();
+]]></code.init>
+      <code.krate><![CDATA[
+outlet_beat = 0;
+
+/* --- events from MIDI --- */
+while (q_rd != q_wr) {
+   uint32_t i = q_rd % QN;
+   uint8_t t = q_type[i], a = q_a[i], b = q_b[i];
+   q_rd++;
+   if (t == EV_PC) {
+      if (a == 12) { edit = !edit; pk_bpm.reset(); pk_len.reset(); }
+      else if (a == 13) metro = !metro;
+      else if (a == 14) { if (running) running = false; else start(); }
+      else if (a == 15) recarm = !recarm;
+   } else if (t == EV_PAD) {
+      int tr = -1;
+      for (int k = 0; k < NTRK; k++) if (padA[k] == a) tr = k;
+      if (tr < 0) continue;
+      if (edit) {
+         sel = tr;
+         if (shift) { for (int s = 0; s < NSTEP; s++) vel[tr][s] = 0; pattern_changes++; }
+      }
+      if (running && recarm) {                 /* live recording, quantize to nearest 16th */
+         int q = step;
+         if (pos > spstep * 0.5f) { q = (step + 1) % length; skip[tr] = q; }
+         vel[tr][q] = b;
+         pattern_changes++;
+      }
+   } else if (t == EV_KEY) {
+      if (edit) edit_key(a);
+   } else if (t == EV_CC) {
+      if (a == 64) shift = b >= 64;
+      else if (edit && a == 13) {                      /* K1: tempo 60..187 */
+         if (pk_bpm.feed(b, bpm - 60)) bpm = 60 + b;
+      }
+      else if (edit && a == 16) {                      /* K4: length, 5 zones of the knob */
+         static const int32_t lens[5] = { 4, 8, 16, 32, 64 };
+         int32_t target = len_index(length) * 128 / 5 + 12;   /* middle of the current zone */
+         if (pk_len.feed(b, target)) {
+            length = lens[b * 5 / 128];
+            if (step >= length) step = 0;
+         }
+      }
+   }
+}
+
+/* --- clock --- */
+spstep = 48000.0f * 60.0f / ((float)bpm * 4.0f);
+if (running) {
+   pos += BUFSIZE;
+   while (pos >= spstep) {
+      pos -= spstep;
+      step = (step + 1) % length;
+      play_step(step);
+      if ((step & 3) == 0) outlet_beat = 1;
+   }
+}
+
+/* --- click audio --- */
+float cv = (float)param_clickvol / (float)(1 << 27);
+for (int j = 0; j < BUFSIZE; j++) {
+   cphase += cinc;
+   outlet_click[j] = (int32_t)((float)(sin_q31(cphase) >> 4) * cenv * cv);
+   cenv *= 0.9985f;
+}
+outlet_edit = edit;
+disp_step = step + 1;
+disp_bpmnow = bpm;
+]]></code.krate>
+      <code.midihandler><![CDATA[
+if (dev != MIDI_DEVICE_USB_HOST) return;
+uint8_t ch = status & 0x0F, type = status & 0xF0;
+if (ch == 9) {                                  /* pads */
+   if (type == MIDI_PROGRAM_CHANGE) push(EV_PC, data1, 0);
+   /* CC mode, bank A pads 1..4 (CC 20..23, press only) = same functions as PC 12..15, no bank switch needed */
+   else if (type == MIDI_CONTROL_CHANGE && data2 > 0 && data1 >= 20 && data1 <= 23) push(EV_PC, 12 + (data1 - 20), 0);
+   else if (type == MIDI_NOTE_ON && data2 > 0) push(EV_PAD, data1, data2);
+} else if (ch == 0) {                           /* keys, knobs, sustain */
+   if (type == MIDI_NOTE_ON && data2 > 0) push(EV_KEY, data1, data2);
+   else if (type == MIDI_CONTROL_CHANGE) push(EV_CC, data1, data2);
+}
+]]></code.midihandler>
+   </object>
+   </patchobj>
+   <patchobj type="patch/object" uuid="3f709756-cac5-47fe-a905-3e3ba5ffbb28" name="screen" x="252" y="182">
+      <params/>
+      <attribs>
+         <objref attributeName="display" obj="oled"/>
+         <objref attributeName="sampler" obj="smp"/>
+         <objref attributeName="seq" obj="seq"/>
+      </attribs>
+      <object id="patch/object" uuid="3f709756-cac5-47fe-a905-3e3ba5ffbb28">
+      <sDescription>OLED screens for smp/sampler + smp/seq (two-colour layout: yellow rows 0..15 = status, blue = content).
+Recording  : REC + slot + time, input level meter, record progress.
+EDIT mode  : the current page of the sequencer (8 tracks x 8 steps), selected track, playhead.
+After a recording (3 s): waveform of the new sample.
+Otherwise  : overview of the 8 slots (length, flashes while playing) + input level.
+Drawing runs in the display thread of smp/oled gfx (10 fps), not in the audio thread.</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets/>
+      <outlets/>
+      <displays/>
+      <params/>
+      <attribs>
+         <objref name="display"/>
+         <objref name="sampler"/>
+         <objref name="seq"/>
+      </attribs>
+      <includes/>
+      <code.declaration><![CDATA[
+#define ZONE 16
+volatile uint32_t kcount;     /* written in k-rate, read by the display thread */
+bool registered;
+
+/* display-thread state */
+char buf[26];
+uint32_t seen_rec_count;
+uint32_t wave_until;          /* show the waveform until kcount reaches this */
+int32_t wave_slot;
+uint8_t wave[128];            /* cached waveform (peak per column, 0..23) */
+int32_t peak[128];            /* scratch for cache_wave (member, not on the 1 KB display-thread stack) */
+
+void cache_wave(int s) {
+   /* peak per display column, normalized to the loudest column (0..23 px) */
+   int n = attr_sampler.len[s];
+   const int16_t *b = attr_sampler.buf[s];
+   int maxv = 1;
+   for (int x = 0; x < 128; x++) {
+      int a0 = (int)((int64_t)n * x / 128), a1 = (int)((int64_t)n * (x + 1) / 128);
+      int stride = (a1 - a0) / 64; if (stride < 1) stride = 1;   /* look at <= 64 samples per column */
+      int m = 0;
+      for (int i = a0; i < a1; i += stride) { int v = b[i] < 0 ? -b[i] : b[i]; if (v > m) m = v; }
+      peak[x] = m;
+      if (m > maxv) maxv = m;
+   }
+   for (int x = 0; x < 128; x++) wave[x] = (uint8_t)(peak[x] * 23 / maxv);
+   wave_slot = s;
+}
+
+void status_line2(void) {
+   chsnprintf(buf, sizeof(buf), "%dBPM %dst %s%s%s", (int)attr_seq.bpm, (int)attr_seq.length,
+              attr_seq.running ? ">" : "-", attr_seq.metro ? "M" : "", attr_seq.recarm ? "R" : "");
+   attr_display.text(0, 8, buf, 1);
+   if (attr_seq.running) {
+      int s = attr_seq.step;
+      chsnprintf(buf, sizeof(buf), "%d.%d", s / 16 + 1, (s / 4) % 4 + 1);
+      attr_display.text(128 - attr_display.textwidth(buf, false), 8, buf, 1);
+   }
+}
+
+void level_meter(int y, int h) {
+   int lv = attr_sampler.level;                 /* 0..32767, show in dB-ish (sqrt) */
+   int w = 0; while ((w + 1) * (w + 1) * 32767 / (118 * 118) <= lv && w < 118) w++;
+   attr_display.rect(8, y, 120, h, 1);
+   for (int x = 0; x < w; x += 3) attr_display.fillrect(10 + x, y + 2, 2, h - 4, 1);
+   attr_display.text(0, y + (h - 7) / 2, "L", 1);
+}
+
+void draw_rec(void) {
+   int s = attr_sampler.rec_slot;
+   uint32_t ms = (uint32_t)attr_sampler.rec_pos / 48;
+   if ((kcount / 1500) & 1) attr_display.fillrect(1, 2, 11, 11, 1);
+   chsnprintf(buf, sizeof(buf), "REC %d", s + 1);
+   attr_display.textbig(16, 1, buf, 1);
+   if (attr_sampler.rec_waiting) attr_display.text(80, 4, "wait..", 1);
+   else { chsnprintf(buf, sizeof(buf), "%d.%ds", (int)(ms / 1000), (int)(ms / 100 % 10)); attr_display.text(84, 4, buf, 1); }
+   level_meter(ZONE + 6, 15);
+   attr_display.text(0, ZONE + 28, "8s", 1);
+   attr_display.rect(14, ZONE + 27, 114, 9, 1);
+   attr_display.fillrect(16, ZONE + 29, (int)(ms * 110 / 8000), 5, 1);
+}
+
+void draw_wave(void) {
+   int s = wave_slot, n = attr_sampler.len[s];
+   chsnprintf(buf, sizeof(buf), "SAMPLE %d  %d.%02ds", s + 1, n / 48000, (n % 48000) / 480);
+   attr_display.text(0, 0, buf, 1);
+   status_line2();
+   const int mid = 40;
+   for (int x = 0; x < 128; x++) attr_display.vline(x, mid - wave[x], 2 * wave[x] + 1, 1);
+}
+
+void draw_edit(void) {
+   chsnprintf(buf, sizeof(buf), "EDIT  PAGE %d/8  TRK %d", (int)attr_seq.page + 1, (int)attr_seq.sel + 1);
+   attr_display.text(0, 0, buf, 1);
+   /* knob pickup hints: which way to turn a knob that has not taken over yet */
+   int d1 = attr_seq.pk_bpm.dir, d4 = attr_seq.pk_len.dir;
+   if (d1 || d4) {
+      chsnprintf(buf, sizeof(buf), "%s%s%s%s", d1 ? "K1" : "", d1 > 0 ? "^" : d1 < 0 ? "v" : "",
+                 d4 ? " K4" : "", d4 > 0 ? "^" : d4 < 0 ? "v" : "");
+      attr_display.text(0, 8, buf, 1);
+   } else status_line2();
+   int pg = attr_seq.page, cur = attr_seq.step;
+   for (int t = 0; t < 8; t++) {
+      int y = ZONE + t * 6;
+      chsnprintf(buf, sizeof(buf), "%d", t + 1);
+      attr_display.text(1, y - 1, buf, 1);
+      if (t == attr_seq.sel) attr_display.invert(0, y, 7, 6);
+      for (int i = 0; i < 8; i++) {
+         int s = pg * 8 + i, x = 10 + i * 14;
+         if (s >= attr_seq.length) { attr_display.pixel(x + 5, y + 2, 1); continue; }   /* beyond length */
+         if (attr_seq.vel[t][s]) attr_display.fillrect(x, y, 12, 5, 1);
+         else if ((s & 3) == 0) attr_display.rect(x, y, 12, 5, 1);
+         else attr_display.hline(x + 4, y + 2, 4, 1);
+      }
+   }
+   if (attr_seq.running && cur / 8 == pg) attr_display.invert(10 + (cur % 8) * 14 - 1, ZONE, 14, 48);
+}
+
+void draw_overview(void) {
+   attr_display.text(0, 0, "SAMPLER", 1);       /* line 1 (yellow) */
+   status_line2();                              /* line 2 (yellow) */
+   for (int s = 0; s < 8; s++) {
+      int x = (s % 4) * 32, y = ZONE + 2 + (s / 4) * 16;
+      int n = attr_sampler.len[s];
+      chsnprintf(buf, sizeof(buf), "%d", s + 1);
+      attr_display.rect(x, y, 31, 14, 1);
+      attr_display.text(x + 2, y + 3, buf, 1);
+      if (n > 0) {
+         chsnprintf(buf, sizeof(buf), "%d.%d", n / 48000, (n / 4800) % 10);
+         attr_display.text(x + 9, y + 3, buf, 1);
+         attr_display.hline(x + 2, y + 11, 1 + n * 26 / (48000 * 8), 1);    /* length bar */
+      } else attr_display.text(x + 12, y + 3, "--", 1);
+      if (attr_sampler.playing(s)) attr_display.invert(x + 1, y + 1, 29, 12);
+   }
+   level_meter(ZONE + 36, 11);
+}
+
+void draw(void) {
+   uint32_t rc = attr_sampler.rec_count;
+   if (rc != seen_rec_count) {                 /* new recording finished: show its waveform for 3 s */
+      seen_rec_count = rc;
+      if (attr_sampler.last_rec >= 0) { cache_wave(attr_sampler.last_rec); wave_until = kcount + 3 * 3000; }
+   }
+   if (attr_sampler.rec_slot >= 0) draw_rec();
+   else if (attr_seq.edit) draw_edit();
+   else if ((int32_t)(wave_until - kcount) > 0) draw_wave();
+   else draw_overview();
+}
+static void drawStatic(void *ctx) { ((attr_parent *)ctx)->draw(); }
+]]></code.declaration>
+      <code.init><![CDATA[
+kcount = 0; registered = false;
+seen_rec_count = 0; wave_until = 0; wave_slot = 0;
+for (int x = 0; x < 128; x++) wave[x] = 0;
+]]></code.init>
+      <code.krate><![CDATA[
+kcount++;
+if (!registered) { registered = true; attr_display.setDrawer(&drawStatic, this, 10); }
+]]></code.krate>
+   </object>
+   </patchobj>
+   <obj type="mix/mix 2" uuid="30c04239c88e09d3fa5c333b784ecf54f1b0e268" name="mixl" x="392" y="336">
+      <params>
+         <frac32.u.map name="gain1" value="64.0"/>
+         <frac32.u.map name="gain2" value="32.0"/>
+      </params>
+      <attribs/>
+   </obj>
+   <obj type="mix/mix 2" uuid="30c04239c88e09d3fa5c333b784ecf54f1b0e268" name="mixr" x="392" y="462">
+      <params>
+         <frac32.u.map name="gain1" value="64.0"/>
+         <frac32.u.map name="gain2" value="32.0"/>
+      </params>
+      <attribs/>
+   </obj>
+   <obj type="ctrl/toggle" uuid="42b8134fa729d54bfc8d62d6ef3fa99498c1de99" name="cuemode" x="392" y="588">
+      <params>
+         <bool32.tgl name="b" value="0"/>
+      </params>
+      <attribs/>
+   </obj>
+   <patchobj type="patch/object" uuid="60e84a10-c9be-4156-b0f6-e0a0bce81538" name="out" x="532" y="336">
+      <params>
+         <bool32.tgl name="cuetomain" value="1"/>
+      </params>
+      <attribs/>
+      <object id="patch/object" uuid="60e84a10-c9be-4156-b0f6-e0a0bce81538">
+      <sDescription>Main output with switchable cue mode. Replaces audio/out stereo (do not use both, and not with smp/out main, out cue or cue split).
+
+cuemode LOW  = STEREO: left/right -> Line Out + headphones in stereo. cue is muted (or added to both sides if "cuetomain" is on).
+cuemode HIGH = CUE:    (left+right)/2 -> Line Out (mono) + headphones; cue -> headphones LEFT ear only.
+
+The codec can only output 2 channels, so stereo main and a headphone-only cue are not possible at the same time (see protocol.md 3.0/3.5).
+Switching: the output fades out (~5 ms), a background thread rewrites the codec mixers (ADAU1961_WriteRegister sleeps ~3 ms per register, so it must not run in the audio thread), then it fades back in. The firmware routing is restored when the patch stops.</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets>
+         <frac32buffer name="left" description="main left"/>
+         <frac32buffer name="right" description="main right"/>
+         <frac32buffer name="cue" description="headphones-only signal (metronome)"/>
+         <bool32 name="cuemode" description="high = cue mode, low = stereo"/>
+      </inlets>
+      <outlets/>
+      <displays>
+         <bool32 name="cueactive" description="lights while the codec is in cue routing"/>
+      </displays>
+      <params>
+         <bool32.tgl name="cuetomain" description="in STEREO mode, add the cue signal to both sides (metronome on the speakers)"/>
+      </params>
+      <attribs/>
+      <includes/>
+      <code.declaration><![CDATA[
+volatile int32_t want;   /* routing requested by the audio thread: 0 = stereo, 1 = cue */
+volatile int32_t have;   /* routing currently set in the codec (written by the worker thread) */
+volatile int32_t state;  /* 0 = running, 1 = fading out, 2 = waiting for worker, 3 = fading in */
+int32_t gain;            /* 0..16 (fade steps of one k-rate cycle each) */
+
+/* ADAU1961 playback mixers, see protocol.md 3.4/3.5 */
+void set_routing(int32_t cue) {
+   if (cue) {
+      ADAU1961_WriteRegister(0x401C, 0x61); /* mixer 3 = DAC L + DAC R -> headphones L */
+      ADAU1961_WriteRegister(0x401E, 0x21); /* mixer 4 = DAC L         -> headphones R */
+      ADAU1961_WriteRegister(0x4020, 0x11); /* line out L = mixer 4 */
+      ADAU1961_WriteRegister(0x4021, 0x11); /* line out R = mixer 4 */
+   } else {                                 /* firmware defaults */
+      ADAU1961_WriteRegister(0x401C, 0x21);
+      ADAU1961_WriteRegister(0x401E, 0x41);
+      ADAU1961_WriteRegister(0x4020, 0x05);
+      ADAU1961_WriteRegister(0x4021, 0x11);
+   }
+}
+
+msg_t worker(void) {
+   while (!chThdShouldTerminate()) {
+      if (state == 2 && want != have) {
+         set_routing(want);
+         have = want;
+      }
+      chThdSleepMilliseconds(2);
+   }
+   chThdExit((msg_t)0);
+   return 0;
+}
+static msg_t worker_entry(void *arg) { return ((attr_parent *)arg)->worker(); }
+WORKING_AREA(wa_worker, 512);
+Thread *thd;
+]]></code.declaration>
+      <code.init><![CDATA[
+want = 0;
+have = 0;        /* firmware boots with stereo routing */
+state = 0;
+gain = 16;
+thd = chThdCreateStatic(wa_worker, sizeof(wa_worker), NORMALPRIO, (tfunc_t)worker_entry, (void *)this);
+]]></code.init>
+      <code.dispose><![CDATA[
+chThdTerminate(thd);
+chThdWait(thd);
+if (have) set_routing(0);
+]]></code.dispose>
+      <code.krate><![CDATA[
+int32_t m = inlet_cuemode > 0 ? 1 : 0;
+
+/* switching state machine: fade out -> worker rewrites codec -> fade in */
+if (state == 0 && m != have) { want = m; state = 1; }
+if (state == 1) { if (--gain <= 0) { gain = 0; state = 2; } }
+if (state == 2 && have == want) { state = 3; }
+if (state == 3) { if (++gain >= 16) { gain = 16; state = 0; } }
+
+int32_t g = gain;   /* 0..16 */
+if (have) {
+   /* cue routing: DAC L = mono main, DAC R = cue */
+   for (int j = 0; j < BUFSIZE; j++) {
+      int32_t mono = (inlet_left[j] >> 1) + (inlet_right[j] >> 1);
+      AudioOutputLeft[j]  += __SSAT((mono >> 4) * g, 28);
+      AudioOutputRight[j] += __SSAT((inlet_cue[j] >> 4) * g, 28);
+   }
+} else {
+   /* stereo routing */
+   bool c = param_cuetomain > 0;
+   for (int j = 0; j < BUFSIZE; j++) {
+      int32_t l = inlet_left[j], r = inlet_right[j];
+      if (c) { l += inlet_cue[j]; r += inlet_cue[j]; }
+      AudioOutputLeft[j]  += __SSAT((l >> 4) * g, 28);
+      AudioOutputRight[j] += __SSAT((r >> 4) * g, 28);
+   }
+}
+disp_cueactive = have;
+]]></code.krate>
+   </object>
+   </patchobj>
+   <patchobj type="patch/object" uuid="17a86938-c530-460c-9ac5-a67a6e1cdc4a" name="keythru" x="532" y="532">
+      <params/>
+      <attribs>
+         <spinner attributeName="inch" value="1"/>
+         <spinner attributeName="outch" value="1"/>
+      </attribs>
+      <object id="patch/object" uuid="17a86938-c530-460c-9ac5-a67a6e1cdc4a">
+      <sDescription>Forwards only NOTE messages of one channel from the USB host port (MPK mini keys) to DIN MIDI OUT.
+CCs (sustain pedal CC64, knobs CC13-20), program changes and other channels (pads on ch 10) are NOT forwarded.
+"block" input: while high, no notes are forwarded (sequencer edit mode). On the rising edge all notes still held are released on DIN, so nothing hangs.</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets>
+         <bool32 name="block" description="High = do not forward notes (held notes get a note-off)"/>
+      </inlets>
+      <outlets/>
+      <displays>
+         <bool32 name="active" description="Lights while at least one forwarded note is held"/>
+      </displays>
+      <params/>
+      <attribs>
+         <spinner name="inch" MinValue="1" MaxValue="16" DefaultValue="1"/>
+         <spinner name="outch" MinValue="1" MaxValue="16" DefaultValue="1"/>
+      </attribs>
+      <includes/>
+      <code.declaration><![CDATA[
+uint32_t held[4];      /* bitmap of the 128 notes currently held on DIN */
+volatile bool blocked;
+bool prev_block;
+
+void set_held(uint8_t n, bool on) {
+   if (on) held[n >> 5] |=  (1u << (n & 31));
+   else    held[n >> 5] &= ~(1u << (n & 31));
+}
+bool is_held(uint8_t n) { return held[n >> 5] & (1u << (n & 31)); }
+]]></code.declaration>
+      <code.init><![CDATA[
+held[0] = held[1] = held[2] = held[3] = 0;
+blocked = false;
+prev_block = false;
+]]></code.init>
+      <code.krate><![CDATA[
+bool b = inlet_block > 0;
+if (b && !prev_block) {
+   blocked = true;
+   for (int n = 0; n < 128; n++) {
+      if (is_held(n)) {
+         MidiSend3(MIDI_DEVICE_DIN, 1, MIDI_NOTE_OFF + (attr_outch - 1), n, 0);
+         set_held(n, false);
+      }
+   }
+} else if (!b) {
+   blocked = false;
+}
+prev_block = b;
+disp_active = (held[0] | held[1] | held[2] | held[3]) != 0;
+]]></code.krate>
+      <code.midihandler><![CDATA[
+if (dev != MIDI_DEVICE_USB_HOST) return;
+if ((status & 0x0F) != (attr_inch - 1)) return;
+uint8_t type = status & 0xF0;
+if (type != MIDI_NOTE_ON && type != MIDI_NOTE_OFF) return;
+
+bool on = (type == MIDI_NOTE_ON) && data2;
+if (on) {
+   if (blocked) return;                 /* new notes are swallowed while blocked */
+   set_held(data1, true);
+} else {
+   if (!is_held(data1)) return;         /* only release what we actually sent */
+   set_held(data1, false);
+}
+MidiSend3(MIDI_DEVICE_DIN, 1, type + (attr_outch - 1), data1, data2);
+]]></code.midihandler>
+   </object>
+   </patchobj>
+   <patchobj type="patch/object" uuid="26b1b65a-1c11-4647-8702-978f16274ec7" name="odfix" x="532" y="616">
+      <params/>
+      <attribs/>
+      <object id="patch/object" uuid="26b1b65a-1c11-4647-8702-978f16274ec7">
+      <sDescription>Fix for DIN MIDI OUT on an ORIGINAL Axoloti Core running Ksoloti firmware.
+Ksoloti sets the MIDI TX pin (PG14) to push-pull. On the Axoloti Core the MIDI out jack has pin 4 on +5 V
+via 220 ohm, so a 3.3 V push-pull "idle high" still leaves ~1.7 V across the receiver's optocoupler:
+a small idle current that sensitive MIDI inputs (e.g. Waldorf Blofeld) cannot tell from data bits.
+The original Axoloti firmware 1.0.12 uses OPEN DRAIN for this pin (no idle current).
+This object switches PG14 to open drain at patch start and back to the Ksoloti setting when the patch stops.
+Put exactly one in every patch that uses DIN MIDI OUT on an Axoloti Core.</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets/>
+      <outlets/>
+      <displays/>
+      <params/>
+      <attribs/>
+      <includes/>
+      <code.init><![CDATA[
+/* same as original Axoloti firmware serial_midi.c */
+palSetPadMode(GPIOG, 14, PAL_MODE_ALTERNATE(8) | PAL_STM32_OTYPE_OPENDRAIN);
+]]></code.init>
+      <code.dispose><![CDATA[
+/* back to the Ksoloti firmware setting (serial_midi.c) */
+palSetPadMode(GPIOG, 14, PAL_MODE_ALTERNATE(8) | PAL_STM32_PUDR_PULLUP | PAL_STM32_OTYPE_PUSHPULL);
+]]></code.dispose>
+   </object>
+   </patchobj>
+   <nets>
+      <net>
+         <source obj="in" outlet="left"/>
+         <dest obj="smp" inlet="inl"/>
+         <dest obj="mixl" inlet="in2"/>
+      </net>
+      <net>
+         <source obj="in" outlet="right"/>
+         <dest obj="smp" inlet="inr"/>
+         <dest obj="mixr" inlet="in2"/>
+      </net>
+      <net>
+         <source obj="smp" outlet="left"/>
+         <dest obj="mixl" inlet="in1"/>
+      </net>
+      <net>
+         <source obj="smp" outlet="right"/>
+         <dest obj="mixr" inlet="in1"/>
+      </net>
+      <net>
+         <source obj="mixl" outlet="out"/>
+         <dest obj="out" inlet="left"/>
+      </net>
+      <net>
+         <source obj="mixr" outlet="out"/>
+         <dest obj="out" inlet="right"/>
+      </net>
+      <net>
+         <source obj="seq" outlet="click"/>
+         <dest obj="out" inlet="cue"/>
+      </net>
+      <net>
+         <source obj="cuemode" outlet="o"/>
+         <dest obj="out" inlet="cuemode"/>
+      </net>
+      <net>
+         <source obj="seq" outlet="edit"/>
+         <dest obj="keythru" inlet="block"/>
+      </net>
+   </nets>
+   <settings>
+      <subpatchmode>no</subpatchmode>
+   </settings>
+   <notes><![CDATA[Generated by tools/build_patch.py - edit lib/objects/ and rebuild]]></notes>
+   <windowPos>
+      <x>100</x>
+      <y>100</y>
+      <width>800</width>
+      <height>500</height>
+   </windowPos>
+</patch-1.0>

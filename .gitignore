@@ -1,0 +1,23 @@
+# Build output, and what setup.bat downloads: JUCE, clap-juce-extensions, CMake
+/build/
+/dist/
+/.tools/
+
+# Binaries and samples
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+*.zip
+*.raw
+*.wav
+*.mid
+
+# Editor backups, Python caches, local settings
+*~
+__pycache__/
+.env*
+/.vs/
+/.vscode/
+/.claude/

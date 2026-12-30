@@ -1,0 +1,149 @@
+<patch-1.0 appVersion="1.1.0">
+   <comment type="patch/comment" x="14" y="14" text="Cue test: Line In L = stand-in for the sampler (main), metronome = cue."/>
+   <comment type="patch/comment" x="14" y="28" text="Expect: Line Out L+R = line in only. Headphones: line in on both ears + click on the LEFT ear."/>
+   <obj type="audio/in stereo" uuid="99848ad6d90a8e615e83b2e619cfc806f28e7281" name="in" x="14" y="70">
+      <params/>
+      <attribs/>
+   </obj>
+   <patchobj type="patch/object" uuid="c21dbfc7-8bf0-44c4-b06e-7339a005212b" name="metro" x="14" y="140">
+      <params>
+         <bool32.tgl name="on" value="1"/>
+         <int32 name="bpm" value="120"/>
+         <frac32.u.map name="volume" value="32.0"/>
+      </params>
+      <attribs/>
+      <object id="patch/object" uuid="c21dbfc7-8bf0-44c4-b06e-7339a005212b">
+      <sDescription>Simple click metronome. 4/4: beat 1 is a higher (1.5x pitch), louder click. Pitch adjustable.
+Outputs the click as audio and a short trigger per beat.</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets/>
+      <outlets>
+         <frac32buffer.bipolar name="out" description="click audio"/>
+         <bool32.pulse name="beat" description="pulse on every beat"/>
+      </outlets>
+      <displays>
+         <int32.label name="beatnr" description="current beat 1..4"/>
+      </displays>
+      <params>
+         <bool32.tgl name="on"/>
+         <int32 name="bpm">
+            <MinValue i="40"/>
+            <MaxValue i="240"/>
+         </int32>
+         <frac32.u.map name="volume"/>
+         <int32 name="pitch" description="click frequency in Hz (beat 1 = 1.5x). 0 = 1000 Hz">
+            <MinValue i="0"/>
+            <MaxValue i="4000"/>
+         </int32>
+      </params>
+      <attribs/>
+      <includes/>
+      <code.declaration><![CDATA[
+uint32_t count;      /* samples since last beat */
+uint32_t beat;       /* 0..3 */
+uint32_t phase, inc; /* click oscillator */
+float env;
+bool pulse;
+]]></code.declaration>
+      <code.init><![CDATA[
+count = 0xFFFFFFF; /* first beat fires immediately */
+beat = 3;
+phase = 0; inc = 0;
+env = 0.0f;
+pulse = false;
+]]></code.init>
+      <code.krate><![CDATA[
+int32_t bpm = param_bpm < 40 ? 120 : param_bpm;   /* 0 = not set yet -> 120 */
+uint32_t period = (48000u * 60u) / bpm;
+bool on = param_on > 0;
+float vol = (float)param_volume / (float)(1 << 27);
+outlet_beat = 0;
+
+for (int i = 0; i < BUFSIZE; i++) {
+   if (on && ++count >= period) {
+      count = 0;
+      beat = (beat + 1) & 3;
+      env = (beat == 0) ? 1.0f : 0.6f;
+      float f = (param_pitch < 50) ? 1000.0f : (float)param_pitch;
+      if (beat == 0) f *= 1.5f;
+      inc = (uint32_t)(f / 48000.0f * 4294967296.0f);
+      phase = 0;
+      outlet_beat = 1;
+   }
+   phase += inc;
+   int32_t s = sin_q31(phase) >> 4;                 /* q27 full scale */
+   outlet_out[i] = (int32_t)((float)s * env * vol);
+   env *= 0.9985f;                                  /* ~15 ms decay at 48 kHz */
+}
+if (!on) { count = 0xFFFFFFF; beat = 3; }
+disp_beatnr = beat + 1;
+]]></code.krate>
+   </object>
+   </patchobj>
+   <patchobj type="patch/object" uuid="971fc7be-fcd4-427c-992a-302f40078f31" name="cue" x="252" y="70">
+      <params/>
+      <attribs/>
+      <object id="patch/object" uuid="971fc7be-fcd4-427c-992a-302f40078f31">
+      <sDescription>Re-routes the ADAU1961 codec mixers so a click/cue signal is heard on the headphones only.
+Feed the MAIN (mono) signal into audio out LEFT and the CUE (metronome) into audio out RIGHT.
+Result:  Line Out L+R = main only (mono)
+         Headphones L  = main + cue
+         Headphones R  = main
+Writes 3 codec registers at patch start, restores the firmware defaults when the patch stops.
+Register bits verified against the Linux adau1761 driver (same mixer block as ADAU1961).</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets/>
+      <outlets/>
+      <displays/>
+      <params/>
+      <attribs/>
+      <includes/>
+      <code.declaration><![CDATA[
+/* ADAU1961 playback mixer registers (see firmware codec_ADAU1961.h) */
+#define CUE_R22_PMIXL0 0x401C  /* left playback mixer  -> LHP  : bit6 right DAC, bit5 left DAC, bit0 enable */
+#define CUE_R24_PMIXR0 0x401E  /* right playback mixer -> RHP  : same bits */
+#define CUE_R26_PLRML  0x4020  /* left line-out mixer  -> LOUT : bits4:3 from right mixer, bits2:1 from left mixer, bit0 enable */
+#define CUE_R27_PLRMR  0x4021  /* right line-out mixer -> ROUT */
+]]></code.declaration>
+      <code.init><![CDATA[
+ADAU1961_WriteRegister(CUE_R22_PMIXL0, 0x61); /* left mixer  = left DAC (main) + right DAC (cue) -> headphones L */
+ADAU1961_WriteRegister(CUE_R24_PMIXR0, 0x21); /* right mixer = left DAC (main) only               -> headphones R */
+ADAU1961_WriteRegister(CUE_R26_PLRML,  0x11); /* line out L  = right mixer (main), +6 dB like the firmware */
+ADAU1961_WriteRegister(CUE_R27_PLRMR,  0x11); /* line out R  = right mixer (main), firmware default */
+]]></code.init>
+      <code.dispose><![CDATA[
+/* firmware defaults, codec_ADAU1961_SAI.c */
+ADAU1961_WriteRegister(CUE_R22_PMIXL0, 0x21);
+ADAU1961_WriteRegister(CUE_R24_PMIXR0, 0x41);
+ADAU1961_WriteRegister(CUE_R26_PLRML,  0x05);
+ADAU1961_WriteRegister(CUE_R27_PLRMR,  0x11);
+]]></code.dispose>
+   </object>
+   </patchobj>
+   <obj type="audio/out stereo" uuid="a1ca7a567f535acc21055669829101d3ee7f0189" name="out" x="252" y="140">
+      <params/>
+      <attribs/>
+   </obj>
+   <nets>
+      <net>
+         <source obj="in" outlet="left"/>
+         <dest obj="out" inlet="left"/>
+      </net>
+      <net>
+         <source obj="metro" outlet="out"/>
+         <dest obj="out" inlet="right"/>
+      </net>
+   </nets>
+   <settings>
+      <subpatchmode>no</subpatchmode>
+   </settings>
+   <notes><![CDATA[Generated by tools/build_patch.py - edit lib/objects/ and rebuild]]></notes>
+   <windowPos>
+      <x>100</x>
+      <y>100</y>
+      <width>800</width>
+      <height>500</height>
+   </windowPos>
+</patch-1.0>

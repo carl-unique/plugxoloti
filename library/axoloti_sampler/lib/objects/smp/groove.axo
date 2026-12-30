@@ -1,0 +1,407 @@
+<objdefs appVersion="1.1.0">
+   <obj.normal id="groove" uuid="6f2c1d0e-8a57-4e0b-9c41-3b7d5a9e2f16">
+      <sDescription>Grooves for smp/sampler: 16 recorded loops of pad hits (no MIDI of its own - controlled by smp/ctrl).
+A groove stores hits: the sounds are the pads of the current performance. Tempo = the tempo of smp/seq.
+A hit = velocity (volume) and, optionally, its own pitch (-12..+12), pan and slice start/end (0..127 of the
+sample; unset = the pad's values). These step parameters are kept sparsely: a hit that has any sets bit 7 of its
+velocity byte and has a record in a hash table (8192 slots = 64 kB SDRAM, about 6000 hits with parameters)
+- only what differs from the pad is stored, in memory and in the groove files.
+Per groove (all saved with it) - a fixed definition:
+- beat unit 4, 8 or 16 (the beat is a quarter, eighth or sixteenth note) and beats per bar 2..16: 4/4, 3/4, 6/8,
+  7/8, 12/8, 16/16 ...
+- grid = steps per QUARTER note: 2 = 8ths, 3 = 8th triplets, 4 = 16ths, 6 = 16th triplets, 8 = 32nds, 12 = 32nd
+  triplets. A beat must be a whole number of steps: all six with quarter beats, 2 / 4 / 6 / 8 / 12 with eighth
+  beats, 4 / 8 / 12 with sixteenth beats.
+  Unit, beats and grid can only be changed while the groove is empty (the hits sit on grid steps).
+- length in bars 1, 2, 4, 8, 16, as far as it fits into 512 steps (bars x steps per bar may not exceed 512).
+- launch: when it starts / stops in the player: 0 = the next beat, 1..5 = the next multiple of 1, 2, 4, 8, 16 of
+  its bars, 6 = one round = as many bars as it has beats per bar (3 bars in 3/4, 4 in 4/4; the default).
+Memory: 16 grooves x 512 steps x 16 pads = 128 kB in SDRAM (read once per step, so SDRAM speed does not matter).
+GROOVE REC: rec_toggle = count-in of cfg_countbars bars (SETTINGS: 1, 2 or 4; one click per beat), then the groove loops with the
+metronome and every pad hit is quantized to the nearest grid step and recorded (overdub: what is already there
+keeps playing). Hits in the last half step of the count-in land on step 1. play_toggle = listen without recording.
+GROOVE EDIT (program A6): step editor for the selected groove. cur = cursor step, epad = selected pad.
+edit_pad(pad, vel) switches that pad's hit at the cursor on/off; set_vel / set_par change the hit at the cursor;
+copy_bar copies the cursor's bar to the next one, clear_range removes a pad's hits in a range.
+GROOVE PLAYER (program A8): toggle(groove) switches a groove on/off, several at a time, all on one shared clock
+of 24 ticks per quarter note (= MIDI clock; every grid divides it, so all grooves stay locked; meters may be mixed: the bar lines
+then meet again after a while). The first groove starts at once and starts the clock; later ones (and switching
+off) wait for THEIR launch point. A groove always starts at its step 1 and loops on its own length.
+off_now(groove) stops one immediately. The clock stops when the last groove is off, and on every program change
+(smp/ctrl). Two grooves hitting the same pad at the same moment = one hit (the louder).
+Recorder and player exclude each other.
+API (k-rate): toggle, off_now, stop_all, set_launch(groove, 0..6), set_meter(groove, beats, grid, unit), rec_toggle,
+play_toggle, stop, hit(pad, vel), select(groove), set_bars(groove, bars), clear(groove), clear_pad(groove, pad).
+API (storage thread): load_begin / load_bars / load_meter / load_launch / load_hit / load_end, cell(groove, step),
+count_hits, is_default, take_dirty, par_reset, load_par, get_par.
+State: sel, state (0 stop, 1 count-in, 2 recording, 3 playing), step, countin, bars[], beats[], unit[], grid[], hits[],
+dirty, changes; player: prun, clock (ticks), on / arm_on / arm_off (bit per groove), pstep[], launch[], quantum(g).</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets/>
+      <outlets/>
+      <displays>
+         <int32.label name="state" description="0 stop, 1 count-in, 2 recording, 3 playing"/>
+         <int32.label name="step" description="current step (1..)"/>
+         <int32.label name="hits" description="hits in the selected groove"/>
+         <int32.label name="meter" description="selected groove: beats per bar * 10000 + beat unit * 100 + steps per quarter"/>
+         <int32.label name="playing" description="player: bit per groove that plays"/>
+         <int32.label name="waiting" description="player: bit per groove waiting for its launch point"/>
+         <int32.label name="clock" description="player clock in ticks (24 per quarter note), -1 = stopped"/>
+      </displays>
+      <params/>
+      <attribs>
+         <objref name="sampler"/>
+         <objref name="seq"/>
+      </attribs>
+      <includes/>
+      <code.declaration><![CDATA[
+#define GRV_N 16                    /* grooves */
+#define GRV_STEPS 512               /* steps per groove (16 bars of 4/4 in 16ths = 256, in 16th triplets = 384) */
+#define GRV_PADS 16
+#define GRV_MAXBARS 16
+#define GRV_DEFBARS 2
+#define GRV_DEFLAUNCH 6             /* default start: one round = as many bars as beats per bar */
+#define GRV_TPB 24                  /* player clock: ticks per QUARTER note (= MIDI clock; a multiple of every grid) */
+#define GRV_COLD(n) __attribute__((section(".sram3.text.grv_" #n), noinline, noclone))
+enum { GRV_STOP, GRV_COUNTIN, GRV_REC, GRV_PLAY };
+
+#define GRV_PFLAG 0x80               /* velocity byte bit 7: the hit has step parameters (pitch / pan / slice) */
+#define GRV_PSLOTS 8192             /* hash table slots (power of 2): 64 kB */
+#define GRV_PMAX 6144               /* used + deleted slots allowed (75 %) */
+#define GRV_PFREE 0xFFFFFFFFu
+#define GRV_PDEAD 0xFFFFFFFEu
+#define GRV_NONE 0xFF               /* pan / slice not set: the pad's value */
+struct GPar { uint32_t key; int8_t pitch; uint8_t pan, ss, se; };
+
+uint8_t *mem;                       /* SDRAM: [groove][step][pad] = velocity (bit 7 = has parameters), 0 = no hit */
+GPar *par;                          /* SDRAM: step parameters, open addressing */
+volatile int32_t par_used;          /* slots used or deleted */
+inline uint8_t *cell(int g, int s) { return mem + ((((int32_t)g << 9) + s) << 4); }
+
+/* ---- state (read by smp/ctrl, smp/storage and the display) ---- */
+volatile int32_t bars[GRV_N];       /* length in bars: 1, 2, 4 ... 32 */
+volatile int32_t unit[GRV_N];       /* beat unit: 4, 8 or 16 (quarter, eighth, sixteenth note) */
+volatile int32_t beats[GRV_N];      /* beats per bar: 2..16 */
+volatile int32_t grid[GRV_N];       /* steps per QUARTER note: 2, 3, 4, 6, 8, 12 (8ths, 8th triplets, 16ths, 16th triplets, 32nds, 32nd triplets) */
+volatile int32_t hits[GRV_N];       /* hits stored (all 1024 steps) */
+volatile uint32_t dirty;            /* bit per groove: changed, not saved yet (smp/storage takes it) */
+volatile uint32_t changes;          /* bumped on every change */
+volatile int32_t cfg_countbars;     /* SETTINGS: count-in before a recording in bars (1, 2, 4) */
+volatile int32_t sel;               /* groove of the recorder and the editor */
+volatile int32_t cur, epad;         /* editor: cursor step, selected pad */
+volatile int32_t state, step, countin;
+float pos;
+int16_t skip[GRV_PADS];             /* a hit quantized forward: do not play it again when its step comes */
+/* ---- player: several grooves on one clock ---- */
+volatile bool prun;                 /* clock running */
+volatile int32_t clock;             /* ticks (24 per quarter note) since the clock started */
+volatile uint32_t on, arm_on, arm_off;   /* bit per groove: playing / starts / stops at its next launch point */
+volatile int32_t pstep[GRV_N];      /* step of each playing groove */
+volatile int32_t launch[GRV_N];     /* per groove (saved): 0 = next beat, 1..5 = every 1, 2, 4, 8, 16 bars, 6 = one round */
+float ppos;
+volatile uint32_t clr_mask;         /* grooves to clear */
+int32_t clr_g, clr_pos;
+
+int32_t sbeat(int g) { return grid[g] * 4 / unit[g]; }               /* steps per beat */
+int32_t tbeat(int g) { return GRV_TPB * 4 / unit[g]; }               /* clock ticks per beat */
+int32_t spb(int g) { return beats[g] * sbeat(g); }                   /* steps per bar */
+static bool meter_ok(int bt, int gr, int un) {                       /* a beat = a whole number of steps */
+   return bt >= 2 && bt <= 16 && (un == 4 || un == 8 || un == 16) && (gr == 2 || gr == 3 || gr == 4 || gr == 6 || gr == 8 || gr == 12) && (gr * 4) % un == 0;
+}
+int32_t steps(int g) { return bars[g] * spb(g); }
+int32_t max_bars(int g) { int b = GRV_MAXBARS; while (b > 1 && b * spb(g) > GRV_STEPS) b >>= 1; return b; }
+int32_t launch_bars(int g) { return launch[g] >= 6 ? beats[g] : 1 << (launch[g] - 1); }   /* launch 1..6 in bars */
+int32_t quantum(int g) { return launch[g] <= 0 ? tbeat(g) : launch_bars(g) * beats[g] * tbeat(g); }   /* launch grid in ticks */
+void mark(int g) { chSysLock(); dirty |= 1u << g; chSysUnlock(); changes++; }
+uint32_t take_dirty(void) { chSysLock(); uint32_t m = dirty; dirty = 0; chSysUnlock(); return m; }
+/* ---- step parameters (sparse) ---- */
+uint32_t pkey(int g, int s, int pad) { return ((uint32_t)g << 14) | ((uint32_t)s << 4) | (uint32_t)pad; }
+int pfind(uint32_t key) {                                            /* slot of key, -1 = none */
+   uint32_t i = (key * 2654435761u) >> 19;                           /* 13 bits */
+   for (int n = 0; n < GRV_PSLOTS; n++, i = (i + 1) & (GRV_PSLOTS - 1)) {
+      uint32_t k = par[i].key;
+      if (k == key) return (int)i;
+      if (k == GRV_PFREE) return -1;
+   }
+   return -1;
+}
+void pdel_slot(int i) {                                              /* delete; give slots back when the run ends here */
+   par[i].key = GRV_PDEAD;
+   if (par[(i + 1) & (GRV_PSLOTS - 1)].key != GRV_PFREE) return;
+   while (par[i].key == GRV_PDEAD) { par[i].key = GRV_PFREE; par_used--; i = (i - 1) & (GRV_PSLOTS - 1); }
+}
+void pdel(int g, int s, int pad) { int i = pfind(pkey(g, s, pad)); if (i >= 0) pdel_slot(i); }
+/* parameters of a hit; false = it has none (defaults returned) */
+bool get_par(int g, int s, int pad, int *pitch, int *pan, int *ss, int *se) {
+   *pitch = 0; *pan = *ss = *se = GRV_NONE;
+   if (!(cell(g, s)[pad] & GRV_PFLAG)) return false;
+   int i = pfind(pkey(g, s, pad));
+   if (i < 0) return false;
+   *pitch = par[i].pitch; *pan = par[i].pan; *ss = par[i].ss; *se = par[i].se;
+   return true;
+}
+/* set the parameters of an existing hit (all default = remove the record); false = no hit there / table full */
+GRV_COLD(set_par) bool set_par(int g, int s, int pad, int pitch, int pan, int ss, int se) {
+   uint8_t *c = cell(g, s) + pad;
+   if (!(*c & 0x7F)) return false;
+   uint32_t key = pkey(g, s, pad);
+   int i = (*c & GRV_PFLAG) ? pfind(key) : -1;
+   if (pitch == 0 && pan == GRV_NONE && ss == GRV_NONE && se == GRV_NONE) {
+      if (i >= 0) pdel_slot(i);
+      *c &= 0x7F;
+      return true;
+   }
+   if (i < 0) {
+      if (par_used >= GRV_PMAX) return false;
+      uint32_t j = (key * 2654435761u) >> 19;
+      while (par[j].key != GRV_PFREE && par[j].key != GRV_PDEAD) j = (j + 1) & (GRV_PSLOTS - 1);
+      if (par[j].key == GRV_PFREE) par_used++;
+      i = (int)j;
+   }
+   par[i].pitch = (int8_t)pitch; par[i].pan = (uint8_t)pan; par[i].ss = (uint8_t)ss; par[i].se = (uint8_t)se;
+   par[i].key = key;
+   *c |= GRV_PFLAG;
+   return true;
+}
+/* hit on / off / new velocity (v 0..127); a hit that stays keeps its parameters */
+void put(int g, int s, int pad, int v) {
+   uint8_t *c = cell(g, s) + pad;
+   if (!*c && v) hits[g]++;
+   if (*c && !v) { hits[g]--; if (*c & GRV_PFLAG) pdel(g, s, pad); }
+   *c = v ? (uint8_t)(v | (*c & GRV_PFLAG)) : 0;
+   mark(g);
+}
+/* play one stored hit (c = its velocity byte) */
+void fire(int g, int s, int pad, uint8_t c) {
+   if (c & GRV_PFLAG) {
+      int pt, pn, ss, se;
+      get_par(g, s, pad, &pt, &pn, &ss, &se);
+      attr_sampler.trigger_s(pad, c & 0x7F, pt, pn == GRV_NONE ? -1 : pn, ss == GRV_NONE ? -1 : ss, se == GRV_NONE ? -1 : se);
+   } else attr_sampler.trigger(pad, c);
+}
+/* recorder: play the hits of the current step (+ metronome on every beat: always while recording) */
+void do_step(void) {
+   const uint8_t *c = cell(sel, step);
+   for (int p = 0; p < GRV_PADS; p++) {
+      if (c[p] && skip[p] != step) fire(sel, step, p, c[p]);
+      if (skip[p] == step) skip[p] = -1;
+   }
+   if (step % sbeat(sel) == 0 && (state == GRV_REC || attr_seq.metro)) attr_seq.click(step % spb(sel) == 0);
+}
+
+/* ---- API (k-rate) ---- */
+GRV_COLD(stop) void stop(void) { state = GRV_STOP; countin = 0; step = 0; pos = 0; }
+void pstop(void) { prun = false; on = arm_on = arm_off = 0; }
+void stop_all(void) { stop(); pstop(); }
+/* player, once per tick: the hits of all grooves whose step starts now, one trigger per pad (the loudest) */
+void pplay(uint32_t fresh) {
+   uint8_t acc[GRV_PADS], accg[GRV_PADS];                            /* loudest hit per pad + its groove */
+   bool any = false;
+   for (uint32_t m = on; m; m &= m - 1) {
+      int g = __builtin_ctz(m);
+      if (fresh & (1u << g)) pstep[g] = 0;
+      else if (clock % (GRV_TPB / grid[g]) == 0) pstep[g] = (pstep[g] + 1) % steps(g);
+      else continue;                                                 /* between two of its steps */
+      if (!any) { any = true; for (int p = 0; p < GRV_PADS; p++) acc[p] = 0; }
+      const uint8_t *c = cell(g, pstep[g]);
+      for (int p = 0; p < GRV_PADS; p++) if ((c[p] & 0x7F) > (acc[p] & 0x7F)) { acc[p] = c[p]; accg[p] = (uint8_t)g; }
+   }
+   if (any) for (int p = 0; p < GRV_PADS; p++) if (acc[p]) fire(accg[p], pstep[accg[p]], p, acc[p]);
+   if (on && attr_seq.metro) {                                        /* metronome: beats and bars of the lowest playing groove */
+      int f = __builtin_ctz(on);
+      if (clock % tbeat(f) == 0) attr_seq.click((clock / tbeat(f)) % beats[f] == 0);
+   }
+}
+GRV_COLD(toggle) void toggle(int g) {
+   if (g < 0 || g >= GRV_N) return;
+   uint32_t b = 1u << g;
+   if (arm_on & b) { arm_on &= ~b; return; }                         /* second touch while waiting = cancel */
+   if (arm_off & b) { arm_off &= ~b; return; }
+   if (on & b) { arm_off |= b; return; }
+   if (!hits[g]) return;                                             /* empty groove */
+   if (prun) { arm_on |= b; return; }
+   stop();                                                           /* first groove: starts now and starts the clock */
+   clock = 0; ppos = 0; on = b; arm_on = arm_off = 0; prun = true;
+   pplay(b);
+}
+GRV_COLD(off_now) void off_now(int g) {
+   if (g < 0 || g >= GRV_N) return;
+   uint32_t b = 1u << g;
+   on &= ~b; arm_on &= ~b; arm_off &= ~b;
+   if (!on && !arm_on) pstop();
+}
+GRV_COLD(start) void start(bool rec) {
+   pstop();                                                          /* one transport at a time */
+   for (int p = 0; p < GRV_PADS; p++) skip[p] = -1;
+   step = 0; pos = 0;
+   if (rec) { countin = spb(sel) * cfg_countbars; state = GRV_COUNTIN; attr_seq.click(true); }   /* count-in */
+   else { state = GRV_PLAY; do_step(); }
+}
+void rec_toggle(void) { if (state) stop(); else start(true); }
+void play_toggle(void) { if (state) stop(); else start(false); }
+/* pad hit (the sound is triggered by smp/ctrl): record it, quantized to the nearest grid step */
+GRV_COLD(hit) void hit(int pad, int v) {
+   if (pad < 0 || pad >= GRV_PADS || v <= 0) return;
+   float spstep = 48000.0f * 60.0f / (float)(attr_seq.bpm * grid[sel]);
+   if (state == GRV_COUNTIN) {
+      if (countin == 1 && pos > spstep * 0.5f) { put(sel, 0, pad, v); skip[pad] = 0; }   /* late in the count-in -> step 1 */
+   } else if (state == GRV_REC) {
+      int q = step;
+      if (pos > spstep * 0.5f) { q = (step + 1) % steps(sel); skip[pad] = (int16_t)q; }
+      put(sel, q, pad, v);
+   }
+}
+GRV_COLD(select) void select(int g) { if (g >= 0 && g < GRV_N && g != sel) { stop(); sel = g; cur = 0; } }
+GRV_COLD(set_bars) void set_bars(int g, int b) {
+   if (g < 0 || g >= GRV_N) return;
+   if (b > max_bars(g)) b = max_bars(g);
+   if (b == bars[g]) return;
+   bars[g] = b;
+   if (g == sel && step >= steps(g)) step %= steps(g);
+   if (g == sel && cur >= steps(g)) cur = 0;
+   mark(g);
+}
+/* meter: beats per bar, grid (steps per quarter), beat unit; combinations that do not fit are ignored.
+   Only on an empty groove (false = it has hits). */
+GRV_COLD(set_meter) bool set_meter(int g, int bt, int gr, int un) {
+   if (g < 0 || g >= GRV_N || !meter_ok(bt, gr, un)) return true;
+   if (bt == beats[g] && gr == grid[g] && un == unit[g]) return true;
+   if (hits[g]) return false;
+   if (g == sel) { stop(); cur = 0; }
+   beats[g] = bt; grid[g] = gr; unit[g] = un;
+   if (bars[g] > max_bars(g)) bars[g] = max_bars(g);
+   mark(g);
+   return true;
+}
+void set_launch(int g, int v) { if (g >= 0 && g < GRV_N && v >= 0 && v <= 6 && v != launch[g]) { launch[g] = v; mark(g); } }
+void clear(int g) { if (g >= 0 && g < GRV_N) clr_mask |= 1u << g; }
+GRV_COLD(clear_pad) void clear_pad(int g, int pad) {
+   if (g < 0 || g >= GRV_N || pad < 0 || pad >= GRV_PADS) return;
+   clear_range(g, pad, 0, GRV_STEPS);
+}
+/* remove a pad's hits in steps s0 .. s0 + n - 1 */
+GRV_COLD(clear_range) void clear_range(int g, int pad, int s0, int n) {
+   if (g < 0 || g >= GRV_N || pad < 0 || pad >= GRV_PADS) return;
+   for (int s = s0; s < s0 + n && s < GRV_STEPS; s++) {
+      uint8_t *c = cell(g, s) + pad;
+      if (!*c) continue;
+      if (*c & GRV_PFLAG) pdel(g, s, pad);
+      *c = 0; hits[g]--;
+   }
+   mark(g);
+}
+/* ---- editor ---- */
+/* a note pad switches its hit at the cursor on (pad velocity = volume) or off and selects that pad; true = it sounds */
+GRV_COLD(edit_pad) bool edit_pad(int pad, int v) {
+   if (pad < 0 || pad >= GRV_PADS) return false;
+   epad = pad;
+   bool was = cell(sel, cur)[pad] != 0;
+   put(sel, cur, pad, was ? 0 : (v > 127 ? 127 : v));
+   return !was;
+}
+/* copy the bar of the cursor to the next bar (wraps at the end of the groove), hits + parameters; the cursor follows */
+GRV_COLD(copy_bar) void copy_bar(void) {
+   int g = sel, n = spb(g), src = (cur / n) * n, dst = (src + n) % steps(g);
+   if (dst == src) return;
+   for (int i = 0; i < n; i++) for (int p = 0; p < GRV_PADS; p++) {
+      put(g, dst + i, p, 0);
+      uint8_t c = cell(g, src + i)[p];
+      if (!c) continue;
+      put(g, dst + i, p, c & 0x7F);
+      int pt, pn, ss, se;
+      if (get_par(g, src + i, p, &pt, &pn, &ss, &se)) set_par(g, dst + i, p, pt, pn, ss, se);
+   }
+   cur = dst + (cur - src);
+}
+
+/* ---- API (storage thread) ---- */
+int count_hits(int g, int nsteps) {
+   int n = 0;
+   const uint8_t *c = cell(g, 0);
+   for (int i = 0; i < nsteps * GRV_PADS; i++) if (c[i]) n++;
+   return n;
+}
+bool is_default(int g) { return bars[g] == GRV_DEFBARS && beats[g] == 4 && grid[g] == 4 && unit[g] == 4 && launch[g] == GRV_DEFLAUNCH; }
+void load_begin(int g) { memset(cell(g, 0), 0, GRV_STEPS * GRV_PADS); hits[g] = 0; bars[g] = GRV_DEFBARS; beats[g] = 4; grid[g] = 4; unit[g] = 4; launch[g] = GRV_DEFLAUNCH; }
+void load_launch(int g, int v) { if (v >= 0 && v <= 6) launch[g] = v; }
+void load_bars(int g, int b) { if (b == 1 || b == 2 || b == 4 || b == 8 || b == 16) bars[g] = b; }
+void load_meter(int g, int bt, int gr, int un) { if (meter_ok(bt, gr, un)) { beats[g] = bt; grid[g] = gr; unit[g] = un; } }
+void load_hit(int g, int s, int pad, int v) {
+   if (s < 0 || s >= GRV_STEPS || pad < 0 || pad >= GRV_PADS || v <= 0) return;
+   cell(g, s)[pad] = (uint8_t)(v > 127 ? 127 : v);
+}
+void par_reset(void) { memset(par, 0xFF, GRV_PSLOTS * sizeof(GPar)); par_used = 0; }   /* before loading all grooves */
+void load_par(int g, int s, int pad, int pitch, int pan, int ss, int se) {
+   if (s < 0 || s >= GRV_STEPS || pad < 0 || pad >= GRV_PADS) return;
+   set_par(g, s, pad, pitch < -12 ? -12 : pitch > 12 ? 12 : pitch, pan, ss, se);
+}
+void load_end(int g) { if (bars[g] > max_bars(g)) bars[g] = max_bars(g); hits[g] = count_hits(g, GRV_STEPS); }
+]]></code.declaration>
+      <code.init><![CDATA[
+static uint8_t _mem[GRV_N * GRV_STEPS * GRV_PADS] __attribute__ ((section (".sdram"), aligned (8)));
+mem = &_mem[0];
+memset(mem, 0, sizeof(_mem));
+static GPar _par[GRV_PSLOTS] __attribute__ ((section (".sdram"), aligned (8)));
+par = &_par[0];
+par_reset();
+cur = 0; epad = 0;
+for (int g = 0; g < GRV_N; g++) { bars[g] = GRV_DEFBARS; beats[g] = 4; grid[g] = 4; unit[g] = 4; hits[g] = 0; pstep[g] = 0; launch[g] = GRV_DEFLAUNCH; }
+for (int p = 0; p < GRV_PADS; p++) skip[p] = -1;
+prun = false; clock = 0; on = arm_on = arm_off = 0; ppos = 0;
+cfg_countbars = 1;
+dirty = 0; changes = 0; sel = 0; state = GRV_STOP; step = 0; countin = 0; pos = 0;
+clr_mask = 0; clr_g = -1; clr_pos = 0;
+]]></code.init>
+      <code.krate><![CDATA[
+/* clear a groove in pieces (64 steps per cycle): 16 kB of SDRAM at once would be audible */
+if (clr_g < 0 && clr_mask) { clr_g = __builtin_ctz(clr_mask); clr_mask &= ~(1u << clr_g); clr_pos = 0; }
+if (clr_g >= 0) {
+   uint8_t *c = cell(clr_g, clr_pos);
+   for (int i = 0; i < 64 * GRV_PADS; i++) if (c[i] & GRV_PFLAG) pdel(clr_g, clr_pos + (i >> 4), i & 15);
+   memset(c, 0, 64 * GRV_PADS);
+   clr_pos += 64;
+   if (clr_pos >= GRV_STEPS) { hits[clr_g] = 0; mark(clr_g); clr_g = -1; }
+}
+if (state) {                                                         /* recorder: one groove, steps of its own grid */
+   float spstep = 48000.0f * 60.0f / (float)(attr_seq.bpm * grid[sel]);
+   pos += BUFSIZE;
+   while (state && pos >= spstep) {
+      pos -= spstep;
+      if (state == GRV_COUNTIN) {
+         countin--;
+         if (countin == 0) { state = GRV_REC; step = 0; do_step(); }
+         else if (countin % sbeat(sel) == 0) attr_seq.click(countin % spb(sel) == 0);   /* accent on every bar */
+      } else {
+         step = (step + 1) % steps(sel);
+         do_step();
+      }
+   }
+}
+if (prun) {                                                          /* player: 24 ticks per quarter note */
+   float sptick = 48000.0f * 60.0f / (float)(attr_seq.bpm * GRV_TPB);
+   ppos += BUFSIZE;
+   while (prun && ppos >= sptick) {
+      ppos -= sptick;
+      clock++;
+      uint32_t fresh = 0, due = 0;                                    /* waiting grooves whose launch point this is */
+      for (uint32_t m = arm_on | arm_off; m; m &= m - 1) { int g = __builtin_ctz(m); if (clock % quantum(g) == 0) due |= 1u << g; }
+      if (due) {
+         fresh = arm_on & due & ~on;
+         on = (on & ~(arm_off & due)) | (arm_on & due);
+         arm_on &= ~due; arm_off &= ~due;
+         if (!on && !arm_on) { pstop(); break; }
+      }
+      pplay(fresh);
+   }
+}
+disp_state = state;
+disp_step = step + 1;
+disp_hits = hits[sel];
+disp_meter = beats[sel] * 10000 + unit[sel] * 100 + grid[sel];
+disp_playing = on;
+disp_waiting = arm_on | arm_off;
+disp_clock = prun ? clock : -1;
+]]></code.krate>
+   </obj.normal>
+</objdefs>

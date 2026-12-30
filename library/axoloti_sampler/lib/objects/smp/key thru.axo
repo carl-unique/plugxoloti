@@ -1,0 +1,70 @@
+<objdefs appVersion="1.1.0">
+   <obj.normal id="key thru" uuid="17a86938-c530-460c-9ac5-a67a6e1cdc4a">
+      <sDescription>Forwards only NOTE messages of one channel from the USB host port (MPK mini keys) to DIN MIDI OUT.
+CCs (sustain pedal CC64, knobs CC13-20), program changes and other channels (pads on ch 10) are NOT forwarded.
+"block" input: while high, no notes are forwarded (sequencer edit mode). On the rising edge all notes still held are released on DIN, so nothing hangs.</sDescription>
+      <author>sampoloti</author>
+      <license>BSD</license>
+      <inlets>
+         <bool32 name="block" description="High = do not forward notes (held notes get a note-off)"/>
+      </inlets>
+      <outlets/>
+      <displays>
+         <bool32 name="active" description="Lights while at least one forwarded note is held"/>
+      </displays>
+      <params/>
+      <attribs>
+         <spinner name="inch" MinValue="1" MaxValue="16" DefaultValue="1"/>
+         <spinner name="outch" MinValue="1" MaxValue="16" DefaultValue="1"/>
+      </attribs>
+      <includes/>
+      <code.declaration><![CDATA[
+uint32_t held[4];      /* bitmap of the 128 notes currently held on DIN */
+volatile bool blocked;
+bool prev_block;
+
+void set_held(uint8_t n, bool on) {
+   if (on) held[n >> 5] |=  (1u << (n & 31));
+   else    held[n >> 5] &= ~(1u << (n & 31));
+}
+bool is_held(uint8_t n) { return held[n >> 5] & (1u << (n & 31)); }
+]]></code.declaration>
+      <code.init><![CDATA[
+held[0] = held[1] = held[2] = held[3] = 0;
+blocked = false;
+prev_block = false;
+]]></code.init>
+      <code.krate><![CDATA[
+bool b = inlet_block > 0;
+if (b && !prev_block) {
+   blocked = true;
+   for (int n = 0; n < 128; n++) {
+      if (is_held(n)) {
+         MidiSend3(MIDI_DEVICE_DIN, 1, MIDI_NOTE_OFF + (attr_outch - 1), n, 0);
+         set_held(n, false);
+      }
+   }
+} else if (!b) {
+   blocked = false;
+}
+prev_block = b;
+disp_active = (held[0] | held[1] | held[2] | held[3]) != 0;
+]]></code.krate>
+      <code.midihandler><![CDATA[
+if (dev != MIDI_DEVICE_USB_HOST) return;
+if ((status & 0x0F) != (attr_inch - 1)) return;
+uint8_t type = status & 0xF0;
+if (type != MIDI_NOTE_ON && type != MIDI_NOTE_OFF) return;
+
+bool on = (type == MIDI_NOTE_ON) && data2;
+if (on) {
+   if (blocked) return;                 /* new notes are swallowed while blocked */
+   set_held(data1, true);
+} else {
+   if (!is_held(data1)) return;         /* only release what we actually sent */
+   set_held(data1, false);
+}
+MidiSend3(MIDI_DEVICE_DIN, 1, type + (attr_outch - 1), data1, data2);
+]]></code.midihandler>
+   </obj.normal>
+</objdefs>
