@@ -7,16 +7,38 @@
 #include "../src/engine/Engine.h"
 #include <atomic>
 #include <iostream>
+#include <set>
 
 struct Worker : juce::Thread { std::function<void()> fn; Worker (std::function<void()> f) : Thread ("w", 16 << 20), fn (std::move (f)) { startThread(); } void run() override { fn(); } ~Worker() override { stopThread (-1); } };
 
+// Modules with a reference attribute only compile together with the module they point to. Tried in turn: modules in the same folder, in the folders above it, and the usual targets.
+static std::vector<ModuleDef::Ptr> partnersFor (const ModuleDef& d, const std::vector<ModuleDef::Ptr>& all)
+{
+    static const char* const usual[] = { "table/", "delay/write", "sss/table/", "sss/delay/", "sss/array/", "tiar/", "rbrt/", "drj/", "TSG/", "jt/", "patch/", "ctrl/", "sel/", "string/", "sptnk/", "phi/", "stream/", "rand/" };
+    std::vector<ModuleDef::Ptr> r; std::set<const ModuleDef*> seen; auto add = [&] (auto&& want) { for (auto& t : all) if (t.get() != &d && t->declaration.trim().isNotEmpty() && want (t->id) && std::none_of (t->attribs.begin(), t->attribs.end(), [] (auto& a) { return a.kind == "objref"; }) && seen.insert (t.get()).second) r.push_back (t); };
+    for (auto dir = d.id.upToLastOccurrenceOf ("/", false, false); dir.isNotEmpty() && dir != d.id; dir = dir.contains ("/") ? dir.upToLastOccurrenceOf ("/", false, false) : juce::String()) add ([&] (const juce::String& id) { return id.startsWith (dir + "/"); });
+    add ([] (const juce::String& id) { return std::any_of (std::begin (usual), std::end (usual), [&] (auto* u) { return id.startsWith (u); }); }); add ([] (const juce::String&) { return true; });
+    return r;
+}
 static int compileAll (const juce::StringArray& roots)
 {
     Library lib; for (auto& r : roots) lib.addFolder (juce::File::getCurrentWorkingDirectory().getChildFile (r.trimCharactersAtStart ("?")), ! r.startsWithChar ('?'));     // "?folder": community modules, stricter rules for include files
     std::vector<ModuleDef::Ptr> defs; for (auto& [id, d] : lib.all()) defs.push_back (d);
-    std::vector<std::string> errors (defs.size()), sources (defs.size()); std::atomic<size_t> next { 0 }; std::atomic<int64_t> us { 0 };
-    static AudioIO io; const auto syms = runtimeSymbols (io);
+    std::vector<std::string> errors (defs.size()); std::vector<ModuleDef::Ptr> partner (defs.size()); std::atomic<size_t> next { 0 }; std::atomic<int64_t> us { 0 };
+    static AudioIO io; const auto syms = runtimeSymbols (io); static int64_t dummy[4096] {};
     const std::map<juce::String, juce::String> builtins { {"attr_midichannel","0"},{"attr_mididevice","0"},{"attr_midiport","0"},{"attr_poly","1"} };
+    auto compileOne = [&] (size_t i, const std::map<juce::String, CodeGen::Ref>& refs) -> std::string
+    {
+        try {        // an exception would end this thread, and the modules it did not get to would count as good
+            auto g = CodeGen::generate (*defs[i], {}, refs, builtins, (unsigned) i + 1); if (! g.error.empty()) return g.error;
+            auto all = syms; for (auto& [sym, target] : g.externs) all[sym] = dummy;
+            const auto t = juce::Time::getHighResolutionTicks(); std::string e; auto m = JitModule::compile (g.source, "module", all, e);
+            us += (int64_t) (1e6 * juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t));
+            return ! m ? e.empty() ? "?" : e : m->symbol ("plx_dsp") ? "" : "no plx_dsp symbol";
+        }
+        catch (const std::exception& ex) { return std::string ("EXCEPTION ") + ex.what(); }
+        catch (...) { return "EXCEPTION of unknown type"; }
+    };
     const auto t0 = juce::Time::getMillisecondCounterHiRes();
     {
         std::vector<std::unique_ptr<Worker>> ws;
@@ -24,36 +46,37 @@ static int compileAll (const juce::StringArray& roots)
             ws.push_back (std::make_unique<Worker> ([&] {
                 for (size_t i; (i = next++) < defs.size();)
                 {
-                    auto& d = *defs[i]; std::map<juce::String, CodeGen::Ref> refs;
-                    for (auto& a : d.attribs) if (a.kind == "objref") { errors[i] = "SKIP objref"; }
-                    if (! errors[i].empty()) continue;
-                    try {        // an exception would end this thread, and the modules it did not get to would count as good
-                    auto g = CodeGen::generate (d, {}, refs, builtins, (unsigned) i + 1); sources[i] = g.source;
-                    if (! g.error.empty()) { errors[i] = g.error; continue; }
-                    const auto t = juce::Time::getHighResolutionTicks();
-                    std::string e; auto m = JitModule::compile (g.source, "module", syms, e);
-                    us += (int64_t) (1e6 * juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t));
-                    if (! m) errors[i] = e.empty() ? "?" : e; else if (! m->symbol ("plx_dsp")) errors[i] = "no plx_dsp symbol";
+                    juce::StringArray refs; for (auto& a : defs[i]->attribs) if (a.kind == "objref") refs.add (a.name);
+                    if (refs.isEmpty()) { errors[i] = compileOne (i, {}); continue; }
+                    std::string first; int tries = 0;
+                    for (auto& t : partnersFor (*defs[i], defs))
+                    {
+                        std::map<juce::String, CodeGen::Ref> m; for (auto& a : refs) m[a] = { t.get(), {} };
+                        auto e = compileOne (i, m); if (e.empty()) { partner[i] = t; break; }
+                        if (first.empty()) first = e; if (++tries == 150) break;
                     }
-                    catch (const std::exception& ex) { errors[i] = std::string ("EXCEPTION ") + ex.what(); }
-                    catch (...) { errors[i] = "EXCEPTION of unknown type"; }
+                    if (partner[i] == nullptr) errors[i] = "no partner found: " + first;
                 }
             }));
     }
     if (const auto list = juce::SystemStats::getEnvironmentVariable ("PLX_FAILLIST", {}); list.isNotEmpty())    // hidden in the module browser; a module is listed only if every variant with its name fails
     {
-        std::map<juce::String, std::pair<bool, juce::String>> byName; for (size_t i = 0; i < defs.size(); ++i) { auto& e = byName[defs[i]->id]; const bool good = errors[i].empty() || errors[i] == "SKIP objref"; if (good) e.first = true; else e.second = juce::String (errors[i]).upToFirstOccurrenceOf ("\n", false, false); }
+        std::map<juce::String, std::pair<bool, juce::String>> byName; for (size_t i = 0; i < defs.size(); ++i) { auto& e = byName[defs[i]->id]; if (errors[i].empty()) e.first = true; else e.second = juce::String (errors[i]).upToFirstOccurrenceOf ("\n", false, false); }
         juce::String t ("# Modules that do not compile in Plugxoloti. Generated by: plxtest compile (PLX_FAILLIST)\n"); for (auto& [id, e] : byName) if (! e.first) t << id << "\t" << e.second << "\n"; juce::File::getCurrentWorkingDirectory().getChildFile (list).replaceWithText (t, false, false, "\n");
     }
-    int ok = 0, skip = 0; std::map<std::string, std::pair<int, std::string>> kinds;
+    if (const auto list = juce::SystemStats::getEnvironmentVariable ("PLX_REPORT", {}); list.isNotEmpty())      // every variant: file, id, uuid, partner id, partner uuid, reference attributes, error
+    {
+        juce::String t; for (size_t i = 0; i < defs.size(); ++i) { auto& d = *defs[i]; juce::StringArray refs; for (auto& a : d.attribs) if (a.kind == "objref") refs.add (a.name); t << d.file.getFullPathName().replaceCharacter ('\\', '/') << "\t" << d.id << "\t" << d.uuid << "\t" << (partner[i] ? partner[i]->id + "\t" + partner[i]->uuid : juce::String ("\t")) << "\t" << refs.joinIntoString ("|") << "\t" << (d.needsHardware() ? "hardware" : "") << "\t" << juce::String::fromUTF8 (errors[i].c_str()).trim().replaceCharacters ("\t\r\n", "  ~") << "\n"; }
+        juce::File::getCurrentWorkingDirectory().getChildFile (list).replaceWithText (t, false, false, "\n");
+    }
+    int ok = 0; std::map<std::string, std::pair<int, std::string>> kinds;
     for (size_t i = 0; i < defs.size(); ++i)
     {
         if (errors[i].empty()) { ++ok; continue; }
-        if (errors[i] == "SKIP objref") { ++skip; continue; }
         auto line = errors[i].substr (0, errors[i].find ('\n')); auto& k = kinds[line]; ++k.first; if (k.second.empty()) k.second = defs[i]->id.toStdString();
     }
-    std::cout << "modules " << defs.size() << "  ok " << ok << "  needs-objref " << skip << "  failed " << (int) defs.size() - ok - skip
-              << "  avg compile " << us / juce::jmax<int64_t> (1, (int64_t) (defs.size() - skip)) << " us  wall " << (int) (juce::Time::getMillisecondCounterHiRes() - t0) << " ms\n";
+    std::cout << "modules " << defs.size() << "  ok " << ok << "  failed " << (int) defs.size() - ok
+              << "  compile time " << us / 1000 << " ms  wall " << (int) (juce::Time::getMillisecondCounterHiRes() - t0) << " ms\n";
     std::vector<std::pair<int, std::string>> v; for (auto& [k, c] : kinds) v.push_back ({ c.first, k + "   [" + c.second + "]" });
     std::sort (v.rbegin(), v.rend()); for (size_t i = 0; i < v.size() && i < 45; ++i) std::cout << "  " << v[i].first << "x " << v[i].second.substr (0, 200) << "\n";
     return 0;
@@ -137,6 +160,13 @@ int main (int argc, char** argv)
 {
     initRuntimeTables(); if (auto c = juce::SystemStats::getEnvironmentVariable ("PLX_SDCARD", {}); c.isNotEmpty()) HostOS::setSdCard (juce::File (c)); juce::StringArray a; for (int i = 1; i < argc; ++i) a.add (juce::String::fromUTF8 (argv[i]));
     if (a.size() > 2 && a[0] == "load") { size_t n = 0; for (int i = 0; i < a[1].getIntValue(); ++i) { Library l; for (int k = 2; k < a.size(); ++k) l.addFolder (juce::File::getCurrentWorkingDirectory().getChildFile (a[k]), true); n = l.all().size(); } std::cout << "loaded " << n << " modules, " << a[1] << " times\n"; return 0; }     // stress test of reading the module files on several cores
+    if (a.size() > 2 && a[0] == "source")   // source <module id> <objects folder>...: the C code a module becomes
+    {
+        const auto id = a[1]; a.removeRange (0, 2); Library l; for (auto& r : a) l.addFolder (juce::File::getCurrentWorkingDirectory().getChildFile (r.trimCharactersAtStart ("?")), ! r.startsWithChar ('?'));
+        for (auto& d : l.variants (id)) { std::map<juce::String, CodeGen::Ref> refs; if (const auto p = juce::SystemStats::getEnvironmentVariable ("PLX_PARTNER", {}); p.isNotEmpty()) for (auto& at : d->attribs) if (at.kind == "objref") refs[at.name] = { l.find (p, {}, {}).get(), {} };
+            auto g = CodeGen::generate (*d, {}, refs, { {"attr_midichannel","0"},{"attr_mididevice","0"},{"attr_midiport","0"},{"attr_poly","1"} }, 1); std::cout << "// " << d->id << " " << d->uuid << " " << g.error << "\n" << g.source << "\n"; }
+        return 0;
+    }
     if (a.size() > 1 && a[0] == "compile") { a.remove (0); return compileAll (a); }
     if (a.size() > 3 && a[0] == "render")   // render <file listing library folders> <wav dir or -> <patch>... | @<file listing patches>
     {
