@@ -7,6 +7,7 @@ sss/midi/polymidiXL2	reads or writes memory that is not its own when its inlets 
 sss/osc/tableOsc	reads or writes memory that is not its own when its inlets get extreme values
 sss/osc/tableOsc2	reads or writes memory that is not its own when its inlets get extreme values
 sss/sel/text2index	does not compile until its settings are filled in
+sss/seq/basearch	reads beyond its table if that has fewer than 3000 patterns
 sss/table/sampleController	reads or writes memory that is not its own when its inlets get extreme values
 sss/table/samplerControllerHQ	reads or writes memory that is not its own when its inlets get extreme values
 sss/table/samplerPlayerHQ	reads or writes memory that is not its own when its inlets get extreme values

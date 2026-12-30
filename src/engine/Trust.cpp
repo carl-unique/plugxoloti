@@ -2,16 +2,23 @@
 #include "Bundle.h"
 #include <juce_cryptography/juce_cryptography.h>
 #include <regex>
-#if ! JUCE_WINDOWS
+#if JUCE_WINDOWS
+ #define NOMINMAX
+ #define WIN32_LEAN_AND_MEAN
+ #include <windows.h>
+#else
  #include <sys/stat.h>
 #endif
 using juce::String;
 
-// Another number whenever the file was saved. JUCE gives whole seconds on Linux: too coarse to notice that another program withdrew an approval just now.
+// Another number whenever the file was saved. The time alone is too coarse to notice that another program withdrew an approval just now, but each save makes a new file with a number of its own.
 static juce::int64 stampOf (const juce::File& f)
 {
    #if JUCE_WINDOWS
-    return f.getLastModificationTime().toMilliseconds();
+    const auto h = CreateFileW (f.getFullPathName().toWideCharPointer(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr); if (h == INVALID_HANDLE_VALUE) return 0;
+    BY_HANDLE_FILE_INFORMATION i {}; const bool ok = GetFileInformationByHandle (h, &i) != 0; CloseHandle (h); if (! ok) return 0;
+    auto join = [] (DWORD high, DWORD low) { return (juce::uint64) high << 32 | low; }; const juce::uint64 mix = 0x9e3779b97f4a7c15u;
+    return (juce::int64) ((join (i.ftLastWriteTime.dwHighDateTime, i.ftLastWriteTime.dwLowDateTime) * mix + join (i.nFileIndexHigh, i.nFileIndexLow)) * mix + i.nFileSizeLow);
    #else
     struct stat s; if (::stat (f.getFullPathName().toRawUTF8(), &s) != 0) return 0;
     #if JUCE_MAC
@@ -19,7 +26,7 @@ static juce::int64 stampOf (const juce::File& f)
     #else
      const auto& t = s.st_mtim;
     #endif
-    return (juce::int64) t.tv_sec * 1000000000 + t.tv_nsec + (juce::int64) s.st_ino;     // each save makes a new file
+    return (juce::int64) t.tv_sec * 1000000000 + t.tv_nsec + (juce::int64) s.st_ino;
    #endif
 }
 
