@@ -2120,7 +2120,7 @@ static int pattern_match_p (gen_ctx_t gen_ctx, const struct pattern *pat, MIR_in
       int immr, imms;
 
       if (op.mode != MIR_OP_INT && op.mode != MIR_OP_UINT) return FALSE;
-      gen_assert (op.mode != MIR_OP_INT || op.u.i >= 0);
+      if (op.mode == MIR_OP_INT && op.u.i < 0) return FALSE; /* x << -5: the insn with a register */
       ch = *++p;
       if (ch == 'r' || ch == 'R') {
         if ((op.mode == MIR_OP_UINT && op.u.i < 0) || rshift_const (op.u.i, ch == 'r') < 0)

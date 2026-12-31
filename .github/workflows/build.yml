@@ -25,9 +25,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { system: windows, runner: windows-2025, file: Plugxoloti-windows.zip }
-          - { system: linux, runner: ubuntu-24.04, file: Plugxoloti-linux.tar.gz }
-          - { system: macos, runner: macos-26, file: Plugxoloti-macos.zip }
+          - { system: windows, runner: windows-2025 }
+          - { system: linux, runner: ubuntu-24.04 }
+          - { system: macos, runner: macos-26 }
     defaults:
       run:
         shell: bash
@@ -61,8 +61,17 @@ jobs:
       # Before the tests, so the files are there to try even if a test fails. A release needs all tests to pass.
       - uses: actions/upload-artifact@v7
         with:
-          path: dist/${{ matrix.file }}
+          path: dist/Plugxoloti-v*-${{ matrix.system }}.*
           archive: false
+          if-no-files-found: error
+
+      # One archive per kind of plugin, for the release
+      - uses: actions/upload-artifact@v7
+        with:
+          name: single-${{ matrix.system }}
+          path: dist/Plugxoloti-v*-${{ matrix.system }}-*
+          compression-level: 0
+          retention-days: 7
           if-no-files-found: error
 
       # The parts "oled" and "link" need a computer that keeps up in real time, so run them on your own PC.
@@ -81,20 +90,27 @@ jobs:
           path: build/test-*/*.png
           if-no-files-found: ignore
 
+  # Collects the archives after every build and checks that none is missing, so a mistake shows before a release. Only a tag creates the draft.
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           pattern: Plugxoloti-*
           path: files
           merge-multiple: true
-      - name: Create a draft release
+          skip-decompress: true      # otherwise the .zip files arrive as folders
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: single-*
+          path: files
+          merge-multiple: true
+      - name: Check the files, create a draft release for a tag
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" files/* --repo "$GITHUB_REPOSITORY" --draft --generate-notes --verify-tag
+          TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+        run: bash tools/release.sh files

@@ -110,7 +110,12 @@ void Library::addFolder (const juce::File& root, bool verified)
         for (auto& d : ModuleDef::parseFile (f, content, prefix, root, verified && (! original || original (f, content))))
             read[i].push_back (d);
     } };
-    for (int i = 0; i < juce::jlimit (0, 7, juce::SystemStats::getNumCpus() - 1) && files.size() > 50; ++i) threads.emplace_back (work); work(); for (auto& t : threads) t.join();
+   #if JUCE_WINDOWS
+    const int helpers = juce::jlimit (0, 7, juce::SystemStats::getNumCpus() - 1);
+   #else
+    const int helpers = 0;      // all names in XML go through one lock of JUCE. On Linux waiting for it is so slow that 8 threads take 14 s and one takes 1 s
+   #endif
+    for (int i = 0; i < helpers && files.size() > 50; ++i) threads.emplace_back (work); work(); for (auto& t : threads) t.join();
     for (auto& list : read)             // in the order of the files, so the first of two modules with the same name is always the same one
         for (auto& d : list)
         {
@@ -429,7 +434,11 @@ std::string spelledForC (std::string s)
     {
         const auto open = s.find_first_not_of (" \t", at + 6); if ((at && isId (s[at - 1])) || open == std::string::npos || s[open] != '(') { at += 6; continue; } const auto q = s.find_first_not_of (" \t", open + 1); if (q == std::string::npos || s[q] != '"') { at += 6; continue; }
         int n = 0; size_t e = q + 1; while (e < s.size() && s[e] != '"') { e += s[e] == '\\' ? 2 : 1; ++n; } const auto close = s.find_first_not_of (" \t", e + 1); if (close == std::string::npos || s[close] != ')') { at += 6; continue; } s.replace (at, close + 1 - at, std::to_string (n)); }
-    static const std::regex choice (R"(([;{}]\s*)([^;{}?:=]+)\?\s*(\w+)\s*=([^;:?{}]+):\s*(\w+)\s*=([^;:?{}]+);)"); s = std::regex_replace (s, choice, "$1if($2)$3=$4;else $5=$6;");
+    static const std::regex choice (R"((\s*)([^;{}?:=]+)\?\s*(\w+)\s*=([^;:?{}]+):\s*(\w+)\s*=([^;:?{}]+);)");
+    for (size_t at = 0; (at = s.find ('?', at)) != std::string::npos; ++at)      // only the statement around it: on Linux a search through a long table needs more stack than there is
+    {
+        const auto before = at ? s.find_last_of (";{}", at - 1) : std::string::npos, end = s.find (';', at); if (before == std::string::npos || end == std::string::npos || end - before > 2000) continue;
+        const auto part = s.substr (before + 1, end - before); std::smatch m; if (! std::regex_match (part, m, choice)) continue; const auto with = m.format ("$1if($2)$3=$4;else $5=$6;"); s.replace (before + 1, part.size(), with); at = before + with.size(); }
     return s;
 }
 // "static const int t[] = { 2 * f }" inside a function, where f is a local constant: only C++ fills such a table when the code gets there first. Without "static" it is filled each time.
@@ -733,9 +742,11 @@ CodeGen::Result CodeGen::generateUnsafe (const ModuleDef& d, const Attribs& valu
         const auto at = st.find_first_not_of (" \t\n"); if (at == std::string::npos || st[at] == '#' || startsWithWord (st, "typedef") || startsWithWord (st, "struct") || startsWithWord (st, "union")) continue; if (! isFunction (st) && ! startsWithWord (st, "enum") && st.find ('(') < st.find ('=')) continue;
         std::set<std::string> own; declaredNames (st, own); for (auto& n : own) if (std::regex_search (s, std::regex ("\\b" + n + "\\s*\\(|#define " + n + "\\b"))) if (s.find ("#define " + n + " plx_own_") == std::string::npos) s += "#undef " + n + "\n#define " + n + " plx_own_" + n + "\n";
     }
-    auto startup = initialisersAtStart (declared) + (isCxx ? cxx.startup() : std::string());
+    auto startup = initialisersAtStart (declared) + (isCxx ? cxx.startup() : std::string()); std::string takeOver;
     static const std::regex pointerTable (R"(^\s*(?:const\s+)?(\w+)\s*\*\s*(\w+)\s*\[[^\]]+\]\s*;\s*$)"); std::smatch pt;      // address 0 can be read on the board: lists of pointers that a module forgets to fill point to silence
-    for (auto& st : declared) if (st.size() < 200 && std::regex_match (st, pt, pointerTable)) { const auto n = pt[2].str(); if (std::regex_search (allCode, std::regex ("!\\s*" + n + "\\s*\\[|" + n + "\\s*\\[[^\\]]*\\]\\s*(==|!=|\\)\\s*[{?&|])"))) continue; startup += "{extern char plx_silence[];int plx_k;for(plx_k=0;plx_k<(int)(sizeof(" + n + ")/sizeof(" + n + "[0]));++plx_k)" + n + "[plx_k]=(void*)plx_silence;}"; }
+    for (auto& st : declared) if (st.size() < 200 && std::regex_match (st, pt, pointerTable)) { const auto n = pt[2].str(); if (std::regex_search (allCode, std::regex ("!\\s*" + n + "\\s*\\[|" + n + "\\s*\\[[^\\]]*\\]\\s*(==|!=|\\)\\s*[{?&|])"))) continue; startup += "{extern char plx_silence[];int plx_k;for(plx_k=0;plx_k<(int)(sizeof(" + n + ")/sizeof(" + n + "[0]));++plx_k)" + n + "[plx_k]=(void*)plx_silence;}";
+            for (auto& [attr, prefix] : refNames)      // a slave that shares the list with its master goes on with the master's list: the master compares the pointers with the end of its own table
+                if (std::regex_search (allCode, std::regex ("\\battr_" + charEscape (attr).toStdString() + "\\s*(\\.|->)\\s*" + n + "\\s*\\["))) { const auto theirs = prefix + n + "[plx_k]"; takeOver += "{extern char plx_silence[];int plx_k;for(plx_k=0;plx_k<(int)(sizeof(" + n + ")/sizeof(" + n + "[0]));++plx_k)if((void*)" + n + "[plx_k]==(void*)plx_silence&&" + theirs + ")" + n + "[plx_k]=(void*)" + theirs + ";}"; break; } }
     for (auto& st : declared) s += st;
 
     std::string disp, ports, undefs; int p = 0; auto allDisplays = (d.krate + d.srate + d.init).toStdString(); allDisplays.erase (std::remove_if (allDisplays.begin(), allDisplays.end(), [] (char c) { return c == ' ' || c == '\t'; }), allDisplays.end()); for (size_t i = 0; (i = allDisplays.find ("==", i)) != std::string::npos;) allDisplays.replace (i, 2, "~~");
@@ -767,7 +778,7 @@ CodeGen::Result CodeGen::generateUnsafe (const ModuleDef& d, const Attribs& valu
     s += "void plx_init(void** plxD){" + (startup.empty() ? startup : completeCalls (startup, calls)) + section ("init", body (d.init)) + "}\n";
     s += "void plx_dispose(void){" + section ("dispose", body (d.dispose)) + "}\n";
     if (d.midi.isNotEmpty()) s += "void plx_midi(int dev,int port,uint8_t status,uint8_t data1,uint8_t data2){" + std::string (ownKnobs ? "PlxSync();\n" : "") + section ("midi", body (d.midi)) + "}\n";
-    s += outs + "void plx_dsp(void** plxP,const int32_t* plxV,void** plxD){\n" + (ownKnobs ? "PlxSync();\n" : "") + ports + section ("krate", body (d.krate));
+    s += outs + "void plx_dsp(void** plxP,const int32_t* plxV,void** plxD){\n" + (ownKnobs ? "PlxSync();\n" : "") + ports + takeOver + section ("krate", body (d.krate));
     if (d.srate.trim().isNotEmpty())
     {
         auto c = body (d.srate); std::set<std::string> bufs;

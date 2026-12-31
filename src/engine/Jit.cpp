@@ -2,6 +2,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <set>
 #include <stdexcept>
 #include <vector>
 #ifdef _WIN32
@@ -98,6 +99,38 @@ void guardDivisions (MIR_context_t ctx, MIR_item_t fn)
     }
 }
 
+// Some modules use a variable that they never gave a value ("for (int n; n < 9; ++n)"). What it holds then depends on
+// the system: 0 here, a crash there. Give every variable that may be read first a 0; MIR removes the ones nobody needs.
+void clearLocals (MIR_context_t ctx, MIR_item_t fn)
+{
+    auto* f = fn->u.func; std::set<MIR_reg_t> written, unset;
+    auto reads = [&] (MIR_reg_t r) { if (r != 0 && written.count (r) == 0) unset.insert (r); };
+    for (auto* i = DLIST_HEAD (MIR_insn_t, f->insns); i; i = DLIST_NEXT (MIR_insn_t, i))
+    {
+        if (i->code == MIR_LABEL) { written.clear(); continue; }      // code from elsewhere can arrive here
+        std::vector<MIR_reg_t> out;
+        for (size_t k = 0; k < i->nops; ++k)
+        {
+            const auto& op = i->ops[k]; int isOut = 0; MIR_insn_op_mode (ctx, i, k, &isOut);
+            if (op.mode == MIR_OP_MEM) { reads (op.u.mem.base); reads (op.u.mem.index); }
+            else if (op.mode == MIR_OP_REG) { if (isOut) out.push_back (op.u.reg); else reads (op.u.reg); }
+        }
+        written.insert (out.begin(), out.end());
+    }
+    for (size_t k = 0; k < f->nargs; ++k) unset.erase (MIR_reg (ctx, VARR_GET (MIR_var_t, f->vars, k).name, f));
+    for (const auto r : unset)
+    {
+        const auto to = MIR_new_reg_op (ctx, r);
+        switch (MIR_reg_type (ctx, r, f))
+        {
+            case MIR_T_F:  MIR_prepend_insn (ctx, fn, MIR_new_insn (ctx, MIR_FMOV, to, MIR_new_float_op (ctx, 0))); break;
+            case MIR_T_D:  MIR_prepend_insn (ctx, fn, MIR_new_insn (ctx, MIR_DMOV, to, MIR_new_double_op (ctx, 0))); break;
+            case MIR_T_LD: MIR_prepend_insn (ctx, fn, MIR_new_insn (ctx, MIR_LDMOV, to, MIR_new_ldouble_op (ctx, 0))); break;
+            default:       MIR_prepend_insn (ctx, fn, MIR_new_insn (ctx, MIR_MOV, to, MIR_new_int_op (ctx, 0))); break;
+        }
+    }
+}
+
 // Malformed input can make c2mir dereference null. Contain it: a typo in the module editor must
 // never take the DAW down. Only hardware faults are handled, C++ exceptions pass through.
 #ifdef _WIN32
@@ -188,7 +221,7 @@ std::unique_ptr<JitModule> JitModule::compile (const std::string& source, const 
         for (auto* m = DLIST_HEAD (MIR_module_t, *MIR_get_module_list (ctx)); m; m = DLIST_NEXT (MIR_module_t, m))
         {
             for (auto* it = DLIST_HEAD (MIR_item_t, m->items); it; it = DLIST_NEXT (MIR_item_t, it))
-                if (it->item_type == MIR_func_item) guardDivisions (ctx, it);
+                if (it->item_type == MIR_func_item) { clearLocals (ctx, it); guardDivisions (ctx, it); }
             MIR_load_module (ctx, m);
         }
         MIR_gen_init (ctx);

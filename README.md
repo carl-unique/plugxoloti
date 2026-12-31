@@ -11,7 +11,23 @@ A modular patcher in the style of the Axoloti/Ksoloti editor, as a plugin and a 
 | Instrument and effect | VST3, LV2, CLAP | VST3, LV2, CLAP | VST3, LV2, CLAP, AU |
 | Standalone app | yes, with ASIO | yes, ALSA and JACK | yes, Core Audio |
 
-Each file works on its own: the modules and patches are inside the binary (about 10 MB of it) and are unpacked at the first start.
+About 3,000 modules and nearly 800 patches are included, among them the Axoloti factory library, its demos and tutorials, and the community's contributions.
+
+**Version 0.1.0 is a first pre-release.** A test program compiled and played all included modules and patches on Windows and Linux. The Mac version passes the automatic tests, but nobody has tried it by hand in a DAW yet. If something does not work, please open an [issue](https://github.com/carl-unique/plugxoloti/issues).
+
+## Install
+Download from the [releases](https://github.com/carl-unique/plugxoloti/releases): one package per system has everything; the smaller files have only one kind (VST3, LV2, CLAP, AU or the app). Unpack it, copy the plugins to the folder below and let your DAW scan again. `Plugxoloti` is the instrument, `Plugxoloti FX` the effect. The app runs from any folder.
+
+| | Windows | Linux | Mac |
+|---|---|---|---|
+| VST3 | `C:\Program Files\Common Files\VST3` | `~/.vst3` | `~/Library/Audio/Plug-Ins/VST3` |
+| CLAP | `C:\Program Files\Common Files\CLAP` | `~/.clap` | `~/Library/Audio/Plug-Ins/CLAP` |
+| LV2 | `%APPDATA%\LV2` | `~/.lv2` | `~/Library/Audio/Plug-Ins/LV2` |
+| AU | | | `~/Library/Audio/Plug-Ins/Components` |
+
+Nothing else is needed: the modules and patches are inside each file (about 10 MB of it) and are unpacked at the first start. To begin, click **Open** and choose a demo, for example `demos/sequencing/303.axp`.
+
+**On Windows** the files are not signed. If Windows stops the app at the first start, choose More info > Run anyway.
 
 **On Linux** the released files need glibc 2.38 or newer: Ubuntu 24.04, Debian 13, Fedora 39 or later. On an older system, build it there.
 
@@ -62,6 +78,7 @@ Everything is in one folder; the **Library** button opens it. Windows: `%APPDATA
 - The network link is uncompressed (about 3 Mbit/s) and not encrypted. When a DAW exports faster than real time, links to other programs or computers do not work.
 - The instrument plugin has its audio input as a side chain, which the DAW switches on. The effect and the app always have an input.
 - Background threads of a module pause while the DAW's audio is off.
+- Variables that a module never sets start at 0. On the board they hold whatever was in memory before.
 
 ## Building
 You need Git and a compiler. Python is needed only if CMake or Ninja is missing.
@@ -72,7 +89,7 @@ You need Git and a compiler. Python is needed only if CMake or Ninja is missing.
 
 1. `setup.bat` (Linux and Mac: `bash setup.sh`) downloads JUCE and clap-juce-extensions in the tested versions into `.tools` and applies `tools/juce-cv-flag.patch` (marks the CV buses as control voltage in VST3).
 2. `build.bat` (`bash build.sh`) builds everything. `build.bat PlugxolotiSynth_CLAP PlugxolotiFX_CLAP` builds only the CLAP versions. The results are in `build/PlugxolotiSynth_artefacts/Release`, `PlugxolotiFX_artefacts` and `PlugxolotiApp_artefacts`.
-3. `bash tools/package.sh` collects them in one archive in `dist/`.
+3. `bash tools/package.sh` puts them in `dist/`: one archive with everything and one for each kind.
 
 `tools/packlib.cpp` packs `library/` into the binaries; `library/axoloti_sampler` is not packed.
 
@@ -86,7 +103,7 @@ You need Git and a compiler. Python is needed only if CMake or Ninja is missing.
 - `plxtest sd <empty folder>`, `plxtest cv send|receive <seconds>`.
 
 **GitHub Actions**
-`.github/workflows/build.yml` builds and tests every push to `main` and every pull request on Windows, Linux and Mac. The results are under Actions > the run > Artifacts. A tag such as `v0.1.0` also creates a draft release with the three archives.
+`.github/workflows/build.yml` builds and tests every push to `main` and every pull request on Windows, Linux and Mac. The results are under Actions > the run > Artifacts. A tag such as `v0.1.0` also creates a draft release with all files, marked as a pre-release. The tag must fit the version in `CMakeLists.txt`.
 
 ## Sources and credits
 None of the third-party modules and patches were changed. The commit is the exact version they were taken from.
@@ -123,7 +140,7 @@ Some modules contain code by other projects, for example Mutable Instruments (É
 | Source | Used for | Licence |
 |---|---|---|
 | [axoloti/axoloti](https://github.com/axoloti/axoloti), [ksoloti/ksoloti](https://github.com/ksoloti/ksoloti) (`27530cd`) | oscillators, filters and tables in `third_party/axoloti_dsp`; the patch and module format | GPL-3.0 |
-| [vnmakarov/mir](https://github.com/vnmakarov/mir) (`ed184d2`) | C compiler in `third_party/mir`; two changes: compiled code cannot open files, and all data of a module lies in one block with free space around it | MIT |
+| [vnmakarov/mir](https://github.com/vnmakarov/mir) (`ed184d2`) | C compiler in `third_party/mir`; changes: compiled code cannot open files, all data of a module lies in one block with free space around it, the bits of a float can be read as an integer (`*(int*)&f`), and ARM64 accepts shifts by a negative constant | MIT |
 | Mutable Instruments Braids, Clouds, Elements, Rings, Streams, Warps by Émilie Gillet, from the firmware of [ksoloti/ksoloti](https://github.com/ksoloti/ksoloti) (`27530cd`) | `third_party/mutable_instruments`, compiled into the plugin because they are C++ templates; changes: delay lines keep their memory in the object, and the samples of Elements are built in | MIT |
 | [JUCE](https://github.com/juce-framework/JUCE) 9.0.7 (`2c30378`) | plugin formats, audio, UI. Contains the VST3, LV2 and ASIO SDKs | AGPL-3.0; the ASIO SDK is used under GPL-3.0 |
 | [clap-juce-extensions](https://github.com/free-audio/clap-juce-extensions) (`b37119e`) | CLAP version | MIT |
